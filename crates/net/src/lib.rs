@@ -1,5 +1,6 @@
 //! QUIC multi-stream transport, Ed25519 TLS 1.3 verification, mDNS LAN discovery, and relay client.
 
+pub mod client_files;
 pub mod client_handshake;
 pub mod client_types;
 pub mod discovery;

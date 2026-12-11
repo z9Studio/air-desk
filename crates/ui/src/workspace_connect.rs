@@ -1,26 +1,28 @@
 use std::net::SocketAddr;
 
 use gpui::{AppContext as _, Context};
-use vexel_core::{ConnectionTransport, CoreError};
-use vexel_net::{RelayClient, probe_quic_reachable};
+use vexel_core::ConnectionTransport;
 use vexel_proto::PeerId;
 
+use crate::panels_modals::strip_airdesk_link;
 use crate::remote_session::RemoteSessionView;
+use crate::session_types::SessionViewEvent;
 use crate::workspace_view::{ActiveSection, WorkspaceView};
 
 impl WorkspaceView {
     /// Launches a local loopback QUIC session for instant self-testing.
     pub fn launch_loopback(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(ref host) = self.host else {
+        let Some(port) = self.host.as_ref().map(|h| h.local_addr().port()) else {
             self.show_toast("Local host listener is unavailable".to_owned(), cx);
             return;
         };
-        let addr = SocketAddr::from(([127, 0, 0, 1], host.local_addr().port()));
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let pw = self.host_pin.clone().or_else(|| self.entered_password(cx));
+        let pid = Some(self.identity.peer_id().clone());
         self.open_session(
             "Loopback Demo".to_owned(),
             addr,
-            Some(self.identity.peer_id().clone()),
+            pid,
             pw,
             ConnectionTransport::Loopback,
             cx,
@@ -38,17 +40,8 @@ impl WorkspaceView {
             self.show_toast("Invalid LAN peer address".to_owned(), cx);
             return;
         };
-        let password = self.entered_password(cx);
-        let pid = PeerId::parse(peer_id).ok();
         self.save_peer_async(peer_id, alias, addr_str, cx);
-        self.open_session(
-            alias.to_owned(),
-            addr,
-            pid,
-            password,
-            ConnectionTransport::QuicLan,
-            cx,
-        );
+        self.open_with_peer_id(alias, addr, peer_id, ConnectionTransport::QuicLan, cx);
     }
 
     pub fn connect_saved_peer(
@@ -59,21 +52,31 @@ impl WorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-            let password = self.entered_password(cx);
-            let pid = PeerId::parse(peer_id).ok();
-            self.open_session(
-                alias.to_owned(),
-                addr,
-                pid,
-                password,
-                ConnectionTransport::QuicDirect,
-                cx,
-            );
+            self.open_with_peer_id(alias, addr, peer_id, ConnectionTransport::QuicDirect, cx);
         } else {
             self.target_input
                 .update(cx, |s, cx| s.set_value(peer_id, cx));
             self.set_section(ActiveSection::Connect, cx);
         }
+    }
+
+    fn open_with_peer_id(
+        &mut self,
+        alias: &str,
+        addr: SocketAddr,
+        peer_id: &str,
+        transport: ConnectionTransport,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let pw = self.entered_password(cx);
+        self.open_session(
+            alias.to_owned(),
+            addr,
+            PeerId::parse(peer_id).ok(),
+            pw,
+            transport,
+            cx,
+        );
     }
 
     pub(crate) fn entered_password(&self, cx: &gpui::App) -> Option<String> {
@@ -83,7 +86,7 @@ impl WorkspaceView {
 
     /// Parses connect form input and initiates a QUIC connection via LAN, direct IP, or relay.
     pub fn submit_connect(&mut self, cx: &mut Context<'_, Self>) {
-        let raw = self.target_input.read(cx).value().trim().to_owned();
+        let raw = strip_airdesk_link(self.target_input.read(cx).value().trim());
         if raw.is_empty() || raw.eq_ignore_ascii_case("loopback") {
             self.launch_loopback(cx);
             return;
@@ -92,13 +95,13 @@ impl WorkspaceView {
         let alias = self.alias_input.read(cx).value().trim().to_owned();
 
         if let Ok(addr) = raw.parse::<SocketAddr>() {
-            let title = if alias.is_empty() {
+            let label = if alias.is_empty() {
                 addr.to_string()
             } else {
                 alias
             };
             self.open_session(
-                title,
+                label,
                 addr,
                 None,
                 password,
@@ -189,54 +192,16 @@ impl WorkspaceView {
             )
         });
         let idx = self.sessions.len();
+        let sub = cx.subscribe(&entity, |this, sess, evt, cx| {
+            if matches!(evt, SessionViewEvent::EndRequested)
+                && let Some(pos) = this.sessions.iter().position(|s| s == &sess)
+            {
+                this.close_session(pos, cx);
+            }
+        });
+        self.subscriptions.push(sub);
         self.sessions.push(entity);
         self.section = ActiveSection::Session(idx);
         cx.notify();
-    }
-
-    fn lookup_relay_and_connect(
-        &mut self,
-        relay_addr: SocketAddr,
-        peer_id: PeerId,
-        alias: String,
-        password: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        let pid = peer_id.clone();
-        let own_id = self.identity.clone();
-        let rt_handle = self.runtime.handle();
-        self.runtime.spawn(async move {
-            let res: Result<Option<(SocketAddr, String, ConnectionTransport)>, CoreError> = async {
-                let client = RelayClient::new(relay_addr)?;
-                let Some((addrs, name)) = client.lookup(&pid).await? else {
-                    return Ok(None);
-                };
-                if let Some(first) = addrs.first()
-                    && let Ok(direct) = first.parse::<SocketAddr>()
-                    && probe_quic_reachable(direct).await
-                {
-                    return Ok(Some((direct, name, ConnectionTransport::QuicDirect)));
-                }
-                let proxy = client.open_bridge_proxy(&own_id, &pid, &rt_handle).await?;
-                Ok(Some((proxy, name, ConnectionTransport::QuicRelay)))
-            }
-            .await;
-            let _ = tx.send(res).await;
-        });
-
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some((addr, name, transport)))) = rx.recv().await {
-                let label = if alias.is_empty() { name } else { alias };
-                let _ = this.update(cx, |view, cx| {
-                    view.open_session(label, addr, Some(peer_id), password, transport, cx);
-                });
-            } else {
-                let _ = this.update(cx, |view, cx| {
-                    view.show_toast("Relay lookup did not find reachable peer".to_owned(), cx);
-                });
-            }
-        })
-        .detach();
     }
 }

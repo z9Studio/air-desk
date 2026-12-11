@@ -52,6 +52,7 @@ impl WindowGeometry {
 /// Top-level Vexel configuration persisted atomically to TOML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VexelConfig {
     pub theme: ThemePreference,
     pub locale: String,
@@ -62,6 +63,7 @@ pub struct VexelConfig {
     pub allow_incoming: bool,
     pub allow_keyboard_mouse: bool,
     pub allow_clipboard: bool,
+    pub allow_audio: bool,
     pub target_fps: u8,
     pub identity_seed_hex: String,
     pub access_password_salt_hex: String,
@@ -80,6 +82,7 @@ impl Default for VexelConfig {
             allow_incoming: true,
             allow_keyboard_mouse: true,
             allow_clipboard: true,
+            allow_audio: true,
             target_fps: 60,
             identity_seed_hex: String::new(),
             access_password_salt_hex: String::new(),

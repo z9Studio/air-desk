@@ -20,7 +20,7 @@ pub(crate) fn render_loopback_card(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement + use<> {
     let copy_btn = copy_icon_btn("loop-copy", colors)
-        .on_click(cx.listener(|this, _, _, cx| this.copy_peer_id(cx)));
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_add_modal(cx)));
     let go_btn = button(
         "launch-loopback",
         t!("connect.loopback_btn").into_owned(),
@@ -44,7 +44,11 @@ pub(crate) fn render_loopback_card(
                 .items_center()
                 .gap_1()
                 .child(copy_btn)
-                .child(go_btn),
+                .child(go_btn)
+                .child(
+                    button("loop-more", "•••", ButtonVariant::Ghost, false, colors)
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_peer_id(cx))),
+                ),
         ))
 }
 
@@ -99,11 +103,14 @@ pub(crate) fn render_saved_card(
 ) -> impl IntoElement + use<> {
     let id = peer.id;
     let uid = u64::try_from(id).unwrap_or_default();
-    let (pid, alias, ep) = (
+    let (pid, alias, ep, mac, ep_wake) = (
         peer.peer_id.clone(),
         peer.alias.clone(),
         peer.endpoint.clone(),
+        peer.mac_addr.clone(),
+        peer.endpoint.clone(),
     );
+    let has_mac = !mac.is_empty();
     let sub = if peer.endpoint.is_empty() {
         peer.peer_id.clone()
     } else {
@@ -127,7 +134,19 @@ pub(crate) fn render_saved_card(
     .on_click(cx.listener(move |this, _, _, cx| this.connect_saved_peer(&pid, &alias, &ep, cx)));
     let del_btn = button(("sv-del", uid), "✕", ButtonVariant::Ghost, false, colors)
         .on_click(cx.listener(move |this, _, _, cx| this.delete_peer(id, cx)));
-
+    let mut act = div().flex().items_center().gap_1().child(pin_btn);
+    if has_mac {
+        act = act.child(
+            button(
+                ("sv-wake", uid),
+                t!("connect.wake_btn").into_owned(),
+                ButtonVariant::Secondary,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.wake_peer(&mac, &ep_wake, cx))),
+        );
+    }
     card_shell(("card-saved", uid), colors)
         .child(card_header(peer.alias.clone(), sub, colors))
         .child(render_device_art(
@@ -136,52 +155,8 @@ pub(crate) fn render_saved_card(
         ))
         .child(card_footer(
             status_dot_label("Saved", false, colors),
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(pin_btn)
-                .child(go_btn)
-                .child(del_btn),
+            act.child(go_btn).child(del_btn),
         ))
-}
-
-pub(crate) fn render_add_card(
-    colors: ThemeColors,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement + use<> {
-    div()
-        .id("card-add-computer")
-        .p_4()
-        .min_h(px(210.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_dashed()
-        .border_color(colors.border)
-        .bg(colors.surface.opacity(0.6))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_1p5()
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| this.copy_peer_id(cx)))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.accent)
-                .child("+"),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.foreground)
-                .child(t!("connect.add_computer").into_owned()),
-        )
-        .child(muted_xs(t!("connect.add_subtitle").into_owned(), colors))
-        .child(muted_xs(t!("connect.add_platforms").into_owned(), colors))
 }
 
 fn muted_xs(text: impl Into<gpui::SharedString>, colors: ThemeColors) -> gpui::Div {

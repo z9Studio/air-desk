@@ -77,10 +77,54 @@ fn render_peer_row(
 ) -> gpui::Div {
     let id = p.id;
     let uid = u64::try_from(id).unwrap_or_default();
-    let pid = p.peer_id.clone();
-    let ep = p.endpoint.clone();
-    let alias = p.alias.clone();
+    let (pid, ep, alias, mac, ep_wake) = (
+        p.peer_id.clone(),
+        p.endpoint.clone(),
+        p.alias.clone(),
+        p.mac_addr.clone(),
+        p.endpoint.clone(),
+    );
+    let has_mac = !mac.is_empty();
     let ts = format_unix_timestamp(p.last_connected_at);
+    let mut actions = div().flex().gap_2().child(
+        button(
+            ("ab-pin", uid),
+            if p.pinned { "★" } else { "☆" },
+            ButtonVariant::Ghost,
+            p.pinned,
+            colors,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(id, cx))),
+    );
+    if has_mac {
+        actions = actions.child(
+            button(
+                ("ab-wake", uid),
+                t!("connect.wake_btn").into_owned(),
+                ButtonVariant::Secondary,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.wake_peer(&mac, &ep_wake, cx))),
+        );
+    }
+    actions = actions
+        .child(
+            button(
+                ("ab-conn", uid),
+                t!("connect.card_connect_btn").into_owned(),
+                ButtonVariant::Primary,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.connect_saved_peer(&pid, &alias, &ep, cx);
+            })),
+        )
+        .child(
+            button(("ab-del", uid), "✕", ButtonVariant::Ghost, false, colors)
+                .on_click(cx.listener(move |this, _, _, cx| this.delete_peer(id, cx))),
+        );
 
     div().pb_2().child(
         div()
@@ -111,37 +155,7 @@ fn render_peer_row(
                             .child(format!("{}  •  {}  •  {ts}", p.peer_id, p.endpoint)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button(
-                            ("ab-pin", uid),
-                            if p.pinned { "★" } else { "☆" },
-                            ButtonVariant::Ghost,
-                            p.pinned,
-                            colors,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(id, cx))),
-                    )
-                    .child(
-                        button(
-                            ("ab-conn", uid),
-                            t!("connect.card_connect_btn").into_owned(),
-                            ButtonVariant::Primary,
-                            false,
-                            colors,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.connect_saved_peer(&pid, &alias, &ep, cx);
-                        })),
-                    )
-                    .child(
-                        button(("ab-del", uid), "✕", ButtonVariant::Ghost, false, colors)
-                            .on_click(cx.listener(move |this, _, _, cx| this.delete_peer(id, cx))),
-                    ),
-            ),
+            .child(actions),
     )
 }
 

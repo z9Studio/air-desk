@@ -6,9 +6,8 @@ use gpui::{
 use rust_i18n::t;
 use vexel_core::{DiscoveredPeer, PeerRecord, VexelConfig};
 
-use crate::panels_cards::{
-    render_add_card, render_lan_card, render_loopback_card, render_saved_card,
-};
+use crate::panels_cards::{render_lan_card, render_loopback_card, render_saved_card};
+use crate::panels_modals::render_add_card;
 use crate::primitives::{icon_button, icon_svg, perm_pill};
 use crate::text_input::TextInput;
 use crate::theme::theme;
@@ -126,45 +125,60 @@ fn render_search_and_perms(
                     .child(div().flex_1().child(alias_input.clone())),
             )
         })
+        .child(render_perm_row(cfg, colors, cx))
+}
+
+fn render_perm_row(
+    cfg: &VexelConfig,
+    colors: crate::theme::ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_2()
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("connect.allow_remote").into_owned()),
-                )
-                .child(
-                    perm_pill(
-                        "perm-ctrl",
-                        cfg.allow_incoming,
-                        t!("connect.perm_control").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_allow_incoming(cx))),
-                )
-                .child(
-                    perm_pill(
-                        "perm-input",
-                        cfg.allow_keyboard_mouse,
-                        t!("connect.perm_input").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_keyboard_mouse(cx))),
-                )
-                .child(
-                    perm_pill(
-                        "perm-clip",
-                        cfg.allow_clipboard,
-                        t!("connect.perm_clipboard").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard_perm(cx))),
-                ),
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(t!("connect.allow_remote").into_owned()),
+        )
+        .child(
+            perm_pill(
+                "perm-ctrl",
+                cfg.allow_incoming,
+                t!("connect.perm_control").into_owned(),
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_allow_incoming(cx))),
+        )
+        .child(
+            perm_pill(
+                "perm-input",
+                cfg.allow_keyboard_mouse,
+                t!("connect.perm_input").into_owned(),
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_keyboard_mouse(cx))),
+        )
+        .child(
+            perm_pill(
+                "perm-audio",
+                cfg.allow_audio,
+                t!("connect.perm_audio").into_owned(),
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_audio_perm(cx))),
+        )
+        .child(
+            perm_pill(
+                "perm-clip",
+                cfg.allow_clipboard,
+                t!("connect.perm_clipboard").into_owned(),
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard_perm(cx))),
         )
 }

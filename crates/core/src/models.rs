@@ -35,6 +35,7 @@ pub struct PeerRecord {
     pub peer_id: String,
     pub alias: String,
     pub endpoint: String,
+    pub mac_addr: String,
     pub pinned: bool,
     pub last_connected_at: i64,
 }
@@ -45,6 +46,7 @@ pub struct NewPeer {
     pub peer_id: String,
     pub alias: String,
     pub endpoint: String,
+    pub mac_addr: String,
 }
 
 impl NewPeer {
@@ -77,7 +79,18 @@ impl NewPeer {
             peer_id: canonical_id,
             alias,
             endpoint: endpoint.into().trim().to_owned(),
+            mac_addr: String::new(),
         })
+    }
+
+    /// Attaches a normalized Wake-on-LAN MAC address if valid.
+    pub fn with_mac(mut self, raw_mac: &str) -> Result<Self, CoreError> {
+        let trimmed = raw_mac.trim();
+        if !trimmed.is_empty() {
+            let parsed = crate::wol::parse_mac(trimmed)?;
+            self.mac_addr = crate::wol::format_mac(parsed);
+        }
+        Ok(self)
     }
 }
 

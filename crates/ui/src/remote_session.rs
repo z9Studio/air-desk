@@ -4,20 +4,22 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, RenderImage, Styled as _, Window, div,
+    Bounds, ClipboardItem, Context, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, RenderImage,
+    Styled as _, Window, div,
 };
 use parking_lot::Mutex;
 use rust_i18n::t;
 use vexel_core::{ConnectionTransport, SessionMetrics};
 use vexel_infra::AsyncRuntime;
 use vexel_net::{ClientEvent, ClientHandle, RemoteClient};
-use vexel_proto::{FileEntry, KeyCode, PeerId};
+use vexel_proto::{FileEntry, KeyCode, MonitorInfo, PeerId};
 
 use crate::remote_canvas::{build_render_image, render_remote_canvas};
 use crate::session_chrome::{
-    render_files_drawer, render_session_placeholder, render_session_toolbar,
+    render_files_drawer, render_floating_pill, render_session_placeholder,
 };
+use crate::session_types::{SessionViewEvent, TransferItem};
 use crate::theme::theme;
 
 /// GPUI view owning one live QUIC remote desktop session, GPU frame buffer, and file drawer.
@@ -30,15 +32,22 @@ pub struct RemoteSessionView {
     pub files_open: bool,
     pub remote_path: String,
     pub remote_files: Vec<FileEntry>,
-    focus_handle: FocusHandle,
-    client: Option<ClientHandle>,
-    current_image: Option<(Arc<RenderImage>, bool)>,
-    stale_images: Vec<Arc<RenderImage>>,
-    frame_size: (u32, u32),
-    last_bounds: Arc<Mutex<Bounds<Pixels>>>,
-    pressed_keys: Arc<Mutex<HashMap<String, KeyCode>>>,
-    last_clipboard: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor: u8,
+    pub audio_muted: bool,
+    pub target_fps: u8,
+    pub transfers: Vec<TransferItem>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) client: Option<ClientHandle>,
+    pub(crate) current_image: Option<(Arc<RenderImage>, bool)>,
+    pub(crate) stale_images: Vec<Arc<RenderImage>>,
+    pub(crate) frame_size: (u32, u32),
+    pub(crate) last_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    pub(crate) pressed_keys: Arc<Mutex<HashMap<String, KeyCode>>>,
+    pub(crate) last_clipboard: String,
 }
+
+impl EventEmitter<SessionViewEvent> for RemoteSessionView {}
 
 impl RemoteSessionView {
     /// Spawns a new QUIC connection to `addr` and streams incoming frames into GPUI.
@@ -89,6 +98,11 @@ impl RemoteSessionView {
             files_open: false,
             remote_path: ".".to_owned(),
             remote_files: Vec::new(),
+            monitors: Vec::new(),
+            active_monitor: 0,
+            audio_muted: false,
+            target_fps: 60,
+            transfers: Vec::new(),
             focus_handle: cx.focus_handle(),
             client,
             current_image: None,
@@ -117,6 +131,17 @@ impl RemoteSessionView {
                 self.frame_size = (width, height);
                 self.metrics.transport = transport;
                 self.status_text = format!("Connected ({width}x{height})");
+                if let Some(ref c) = self.client {
+                    c.list_remote_dir(self.remote_path.clone());
+                }
+                cx.notify();
+            }
+            ClientEvent::Monitors(monitors) => {
+                self.active_monitor = monitors
+                    .iter()
+                    .find(|m| m.is_primary)
+                    .map_or(0, |m| m.index);
+                self.monitors = monitors;
                 cx.notify();
             }
             ClientEvent::Frame(frame) => {
@@ -136,6 +161,16 @@ impl RemoteSessionView {
                 self.remote_files = entries;
                 cx.notify();
             }
+            ClientEvent::FileTransferred(msg) => {
+                self.status_text.clone_from(&msg);
+                for item in &mut self.transfers {
+                    if !item.completed && msg.contains(&item.file_name) {
+                        item.completed = true;
+                        item.status.clone_from(&msg);
+                    }
+                }
+                cx.notify();
+            }
             ClientEvent::Error(err) => {
                 self.status_text = err;
                 cx.notify();
@@ -153,55 +188,6 @@ impl RemoteSessionView {
             }
         }
     }
-
-    /// Pushes local clipboard text to the remote host.
-    pub fn push_clipboard(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
-            && !text.is_empty()
-            && let Some(ref c) = self.client
-        {
-            self.last_clipboard.clone_from(&text);
-            c.send_clipboard_text(text);
-        }
-    }
-
-    /// Drains any GPU-uploaded images before closing this tab so textures do not leak.
-    pub fn take_gpu_images(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut out = std::mem::take(&mut self.stale_images);
-        if let Some((img, painted)) = self.current_image.take()
-            && painted
-        {
-            out.push(img);
-        }
-        out
-    }
-
-    /// Sends disconnect over QUIC.
-    pub fn disconnect(&mut self) {
-        if let Some(ref c) = self.client {
-            c.disconnect();
-        }
-        self.connected = false;
-    }
-
-    /// Requests a full keyframe from the remote host.
-    pub fn request_keyframe(&self) {
-        if let Some(ref c) = self.client {
-            c.request_keyframe();
-        }
-    }
-
-    /// Toggles the remote file browser drawer.
-    pub fn toggle_files(&mut self, cx: &mut Context<'_, Self>) {
-        self.files_open = !self.files_open;
-        if self.files_open
-            && let Some(ref c) = self.client
-        {
-            c.list_remote_dir(self.remote_path.clone());
-        }
-        cx.notify();
-    }
 }
 
 impl Focusable for RemoteSessionView {
@@ -218,7 +204,6 @@ impl Render for RemoteSessionView {
             *painted = true;
             Arc::clone(img)
         });
-        let toolbar = render_session_toolbar(self.metrics, self.files_open, cx);
         let pane = if current.is_some() {
             let bounds = &self.last_bounds;
             let keys = &self.pressed_keys;
@@ -228,20 +213,35 @@ impl Render for RemoteSessionView {
         } else {
             render_session_placeholder(self.status_text.clone(), colors)
         };
-        let body = div()
+        let floating_pill = render_floating_pill(
+            self.monitors.len(),
+            self.active_monitor,
+            self.files_open,
+            self.audio_muted,
+            self.target_fps,
+            cx,
+        );
+        let canvas_stage = div()
             .flex_1()
             .min_h_0()
-            .flex()
-            .child(div().flex_1().min_h_0().relative().child(pane))
-            .when(self.files_open, |el| {
-                el.child(render_files_drawer(&self.remote_files, cx))
-            });
+            .relative()
+            .child(pane)
+            .child(floating_pill);
+
         div()
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .flex_col()
-            .child(toolbar)
-            .child(body)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_paths(paths.paths(), cx);
+            }))
+            .child(canvas_stage)
+            .when(self.files_open, |el| {
+                el.child(render_files_drawer(
+                    &self.remote_path,
+                    &self.remote_files,
+                    cx,
+                ))
+            })
     }
 }

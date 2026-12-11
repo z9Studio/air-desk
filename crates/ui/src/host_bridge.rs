@@ -4,11 +4,11 @@ use std::sync::Arc;
 use gpui::Context;
 use rust_i18n::t;
 use tokio::sync::Notify;
-use vexel_core::VexelConfig;
+use vexel_core::{ConnectionTransport, CoreError, VexelConfig};
 use vexel_infra::{AsyncRuntime, ConfigStore};
 use vexel_media::{EnigoInjector, NoopInjector, SyntheticCapturer, XcapCapturer};
-use vexel_net::{HostConfig, HostServer, RelayClient};
-use vexel_proto::{NodeIdentity, generate_pin, hash_password, random_bytes};
+use vexel_net::{HostConfig, HostServer, RelayClient, probe_quic_reachable};
+use vexel_proto::{NodeIdentity, PeerId, generate_pin, hash_password, random_bytes};
 
 use crate::workspace_view::WorkspaceView;
 
@@ -62,6 +62,7 @@ pub(crate) fn start_host_listener(
         password_hash: Some(hash),
         allow_keyboard_mouse: config.allow_keyboard_mouse,
         allow_clipboard: config.allow_clipboard,
+        allow_audio: config.allow_audio,
         file_root,
         capturer_factory: Arc::new(|| match XcapCapturer::primary() {
             Ok(cap) => Ok(Box::new(cap)),
@@ -124,25 +125,32 @@ impl WorkspaceView {
     pub fn toggle_keyboard_mouse(&mut self, cx: &mut Context<'_, Self>) {
         self.config.allow_keyboard_mouse = !self.config.allow_keyboard_mouse;
         self.save_config_async();
-        if let Some(ref host) = self.host {
-            host.set_permissions(
-                self.config.allow_keyboard_mouse,
-                self.config.allow_clipboard,
-            );
-        }
+        self.sync_host_permissions();
         cx.notify();
     }
 
     pub fn toggle_clipboard_perm(&mut self, cx: &mut Context<'_, Self>) {
         self.config.allow_clipboard = !self.config.allow_clipboard;
         self.save_config_async();
+        self.sync_host_permissions();
+        cx.notify();
+    }
+
+    pub fn toggle_audio_perm(&mut self, cx: &mut Context<'_, Self>) {
+        self.config.allow_audio = !self.config.allow_audio;
+        self.save_config_async();
+        self.sync_host_permissions();
+        cx.notify();
+    }
+
+    fn sync_host_permissions(&self) {
         if let Some(ref host) = self.host {
             host.set_permissions(
                 self.config.allow_keyboard_mouse,
                 self.config.allow_clipboard,
+                self.config.allow_audio,
             );
         }
-        cx.notify();
     }
 
     pub fn save_settings(&mut self, cx: &mut Context<'_, Self>) {
@@ -180,5 +188,52 @@ impl WorkspaceView {
         self.host_pin = host_out.access_pin;
         self.relay_stop =
             start_relay_agent(&self.config, &self.identity, listen_port, &self.runtime);
+    }
+
+    pub(crate) fn lookup_relay_and_connect(
+        &mut self,
+        relay_addr: SocketAddr,
+        peer_id: PeerId,
+        alias: String,
+        password: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let pid = peer_id.clone();
+        let own_id = self.identity.clone();
+        let rt_handle = self.runtime.handle();
+        self.runtime.spawn(async move {
+            let res: Result<Option<(SocketAddr, String, ConnectionTransport)>, CoreError> = async {
+                let client = RelayClient::new(relay_addr)?;
+                let Some((addrs, name)) = client.lookup(&pid).await? else {
+                    return Ok(None);
+                };
+                if let Some(first) = addrs.first()
+                    && let Ok(direct) = first.parse::<SocketAddr>()
+                    && probe_quic_reachable(direct).await
+                {
+                    return Ok(Some((direct, name, ConnectionTransport::QuicDirect)));
+                }
+                let proxy = client.open_bridge_proxy(&own_id, &pid, &rt_handle).await?;
+                Ok(Some((proxy, name, ConnectionTransport::QuicRelay)))
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+
+        cx.spawn(async move |this, cx| match rx.recv().await {
+            Ok(Ok(Some((addr, name, transport)))) => {
+                let label = if alias.is_empty() { name } else { alias };
+                let _ = this.update(cx, |v, cx| {
+                    v.open_session(label, addr, Some(peer_id), password, transport, cx);
+                });
+            }
+            _ => {
+                let _ = this.update(cx, |v, cx| {
+                    v.show_toast("Relay lookup did not find reachable peer".to_owned(), cx);
+                });
+            }
+        })
+        .detach();
     }
 }

@@ -61,6 +61,14 @@ impl Database {
             )
             .map_err(|err| CoreError::Storage(format!("migration v1 failed: {err}")))?;
         }
+        if version < 2 {
+            let _ = conn.execute(
+                "ALTER TABLE peers ADD COLUMN mac_addr TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .map_err(|err| CoreError::Storage(format!("migration v2 failed: {err}")))?;
+        }
 
         Ok(())
     }
@@ -69,18 +77,19 @@ impl Database {
     pub fn upsert_peer(&self, peer: &NewPeer) -> Result<PeerRecord, CoreError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO peers (peer_id, alias, endpoint, last_connected_at)
-             VALUES (?1, ?2, ?3, unixepoch())
+            "INSERT INTO peers (peer_id, alias, endpoint, mac_addr, last_connected_at)
+             VALUES (?1, ?2, ?3, ?4, unixepoch())
              ON CONFLICT(peer_id) DO UPDATE SET
                alias = excluded.alias,
                endpoint = CASE WHEN excluded.endpoint != '' THEN excluded.endpoint ELSE peers.endpoint END,
+               mac_addr = CASE WHEN excluded.mac_addr != '' THEN excluded.mac_addr ELSE peers.mac_addr END,
                last_connected_at = unixepoch()",
-            rusqlite::params![peer.peer_id, peer.alias, peer.endpoint],
+            rusqlite::params![peer.peer_id, peer.alias, peer.endpoint, peer.mac_addr],
         )
         .map_err(|err| CoreError::Storage(format!("failed to upsert peer: {err}")))?;
 
         conn.query_row(
-            "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at FROM peers WHERE peer_id = ?1",
+            "SELECT id, peer_id, alias, endpoint, mac_addr, pinned, last_connected_at FROM peers WHERE peer_id = ?1",
             rusqlite::params![peer.peer_id],
             Self::map_peer,
         )
@@ -92,7 +101,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at
+                "SELECT id, peer_id, alias, endpoint, mac_addr, pinned, last_connected_at
                  FROM peers ORDER BY pinned DESC, last_connected_at DESC, id DESC",
             )
             .map_err(|err| CoreError::Storage(format!("failed to prepare peers query: {err}")))?;
@@ -116,7 +125,7 @@ impl Database {
             return Err(CoreError::NotFound(format!("peer {id}")));
         }
         conn.query_row(
-            "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at FROM peers WHERE id = ?1",
+            "SELECT id, peer_id, alias, endpoint, mac_addr, pinned, last_connected_at FROM peers WHERE id = ?1",
             rusqlite::params![id],
             Self::map_peer,
         )
@@ -136,14 +145,15 @@ impl Database {
     }
 
     fn map_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
-        let pinned_int: i64 = row.get(4)?;
+        let pinned_int: i64 = row.get(5)?;
         Ok(PeerRecord {
             id: row.get(0)?,
             peer_id: row.get(1)?,
             alias: row.get(2)?,
             endpoint: row.get(3)?,
+            mac_addr: row.get(4)?,
             pinned: pinned_int != 0,
-            last_connected_at: row.get(5)?,
+            last_connected_at: row.get(6)?,
         })
     }
 }

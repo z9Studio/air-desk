@@ -98,6 +98,7 @@ fn run_headless_host(
             password_hash: Some(hash),
             allow_keyboard_mouse: config.allow_keyboard_mouse,
             allow_clipboard: config.allow_clipboard,
+            allow_audio: config.allow_audio,
             file_root,
             capturer_factory: Arc::new(|| match XcapCapturer::primary() {
                 Ok(c) => Ok(Box::new(c)),

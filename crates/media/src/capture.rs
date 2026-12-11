@@ -1,4 +1,5 @@
 use vexel_core::CoreError;
+use vexel_proto::MonitorInfo;
 use xcap::Monitor;
 
 /// Raw captured desktop frame in BGRA pixel order (ready for GPUI `RenderImage` upload).
@@ -18,6 +19,12 @@ pub trait ScreenCapturer: Send {
         self.dimensions()
     }
     fn origin(&self) -> (i32, i32);
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        Vec::new()
+    }
+    fn switch_monitor(&mut self, _index: u8) -> Result<(), CoreError> {
+        Ok(())
+    }
     fn capture_bgra(&mut self) -> Result<CapturedFrame, CoreError>;
 }
 
@@ -31,6 +38,43 @@ pub struct XcapCapturer {
 }
 
 impl XcapCapturer {
+    /// Lists all active OS displays with geometry metadata.
+    #[must_use]
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        let Ok(monitors) = Monitor::all() else {
+            return Vec::new();
+        };
+        monitors
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let index = u8::try_from(i).ok()?;
+                let name = m.name().unwrap_or_else(|_| format!("Display {}", i + 1));
+                let width = m.width().unwrap_or(1920);
+                let height = m.height().unwrap_or(1080);
+                let is_primary = m.is_primary().unwrap_or(i == 0);
+                Some(MonitorInfo {
+                    index,
+                    name,
+                    width,
+                    height,
+                    is_primary,
+                })
+            })
+            .collect()
+    }
+
+    /// Opens the display at `index` (falling back to primary/first display).
+    pub fn by_index(index: usize) -> Result<Self, CoreError> {
+        let monitors = Monitor::all().map_err(|err| CoreError::Media(err.to_string()))?;
+        let monitor = monitors
+            .get(index)
+            .cloned()
+            .or_else(|| monitors.into_iter().next())
+            .ok_or_else(|| CoreError::Media("no active monitor found".to_owned()))?;
+        Ok(Self::from_monitor(monitor))
+    }
+
     /// Opens the primary monitor (or first available display).
     pub fn primary() -> Result<Self, CoreError> {
         let monitors = Monitor::all().map_err(|err| CoreError::Media(err.to_string()))?;
@@ -40,19 +84,21 @@ impl XcapCapturer {
             .cloned()
             .or_else(|| monitors.into_iter().next())
             .ok_or_else(|| CoreError::Media("no active monitor found".to_owned()))?;
+        Ok(Self::from_monitor(monitor))
+    }
 
+    fn from_monitor(monitor: Monitor) -> Self {
         let origin_x = monitor.x().unwrap_or(0);
         let origin_y = monitor.y().unwrap_or(0);
         let width = monitor.width().unwrap_or(1920);
         let height = monitor.height().unwrap_or(1080);
-
-        Ok(Self {
+        Self {
             monitor,
             origin_x,
             origin_y,
             width,
             height,
-        })
+        }
     }
 }
 
@@ -63,6 +109,16 @@ impl ScreenCapturer for XcapCapturer {
 
     fn origin(&self) -> (i32, i32) {
         (self.origin_x, self.origin_y)
+    }
+
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        Self::list_monitors()
+    }
+
+    fn switch_monitor(&mut self, index: u8) -> Result<(), CoreError> {
+        let next = Self::by_index(usize::from(index))?;
+        *self = next;
+        Ok(())
     }
 
     fn capture_bgra(&mut self) -> Result<CapturedFrame, CoreError> {

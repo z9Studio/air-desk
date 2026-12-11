@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -7,10 +8,11 @@ use quinn::Endpoint;
 use tokio::sync::mpsc;
 use vexel_core::{ConnectionTransport, CoreError};
 use vexel_media::TileDeltaDecoder;
-use vexel_proto::{ClipboardMsg, ControlMsg, FileMsg, InputMsg, PeerId, StreamKind};
+use vexel_proto::{ClipboardMsg, ControlMsg, InputMsg, PeerId, StreamKind};
 
+use crate::client_files::run_file_client_loop;
 use crate::client_handshake::perform_handshake;
-pub use crate::client_types::{ClientEvent, ClientHandle, RemoteFrame};
+pub use crate::client_types::{ClientEvent, ClientHandle, FileCommand, RemoteFrame};
 use crate::framed_io::{read_frame, write_frame, write_stream_kind};
 use crate::tls::build_client_config;
 use crate::video_rx::spawn_video_receivers;
@@ -46,7 +48,9 @@ impl RemoteClient {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (file_tx, file_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let audio_muted = Arc::new(AtomicBool::new(false));
         let ctrl_tx_bg = ctrl_tx.clone();
+        let muted_bg = Arc::clone(&audio_muted);
 
         handle.spawn(async move {
             let res = run_client(
@@ -62,6 +66,7 @@ impl RemoteClient {
                 ctrl_rx,
                 file_rx,
                 clip_rx,
+                muted_bg,
             )
             .await;
             if let Err(err) = res {
@@ -77,6 +82,7 @@ impl RemoteClient {
             ctrl: ctrl_tx,
             file: file_tx,
             clip: clip_tx,
+            audio_muted,
         })
     }
 }
@@ -93,8 +99,9 @@ async fn run_client(
     mut input_rx: mpsc::UnboundedReceiver<InputMsg>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<ControlMsg>,
-    mut file_rx: mpsc::UnboundedReceiver<FileMsg>,
+    file_rx: mpsc::UnboundedReceiver<FileCommand>,
     mut clip_rx: mpsc::UnboundedReceiver<ClipboardMsg>,
+    audio_muted: Arc<AtomicBool>,
 ) -> Result<(), CoreError> {
     let conn_fut = endpoint
         .connect(addr, "vexel.peer")
@@ -127,7 +134,7 @@ async fn run_client(
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
     write_stream_kind(&mut input_send, StreamKind::Input).await?;
-    let (mut file_send, mut file_recv) = conn
+    let (mut file_send, file_recv) = conn
         .open_bi()
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -140,7 +147,15 @@ async fn run_client(
 
     let decoder = Arc::new(Mutex::new(TileDeltaDecoder::new()));
     let rtt_ms = Arc::new(Mutex::new(0.0f32));
-    spawn_video_receivers(&conn, &decoder, &events_tx, &ctrl_tx, &rtt_ms, transport);
+    spawn_video_receivers(
+        &conn,
+        &decoder,
+        &events_tx,
+        &ctrl_tx,
+        &rtt_ms,
+        &audio_muted,
+        transport,
+    );
 
     let tx_clip = events_tx.clone();
     tokio::spawn(async move {
@@ -151,22 +166,12 @@ async fn run_client(
         }
     });
 
-    let tx_file = events_tx.clone();
-    tokio::spawn(async move {
-        while let Ok(Some(msg)) = read_frame::<FileMsg>(&mut file_recv).await {
-            match msg {
-                FileMsg::DirListing { path, entries } => {
-                    let _ = tx_file
-                        .send(ClientEvent::DirListing { path, entries })
-                        .await;
-                }
-                FileMsg::Error { message } => {
-                    let _ = tx_file.send(ClientEvent::Error(message)).await;
-                }
-                _ => {}
-            }
-        }
-    });
+    tokio::spawn(run_file_client_loop(
+        file_send,
+        file_recv,
+        file_rx,
+        events_tx.clone(),
+    ));
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let start = Instant::now();
@@ -182,6 +187,9 @@ async fn run_client(
                         let now_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(sent_us);
                         *rtt_ms.lock() = now_us.saturating_sub(sent_us) as f32 / 1000.0;
                     }
+                    ControlMsg::Monitors(monitors) => {
+                        let _ = events_tx.send(ClientEvent::Monitors(monitors)).await;
+                    }
                     ControlMsg::Disconnect { reason } => {
                         let _ = events_tx.send(ClientEvent::Disconnected(reason)).await;
                         break;
@@ -195,7 +203,6 @@ async fn run_client(
                 let _ = write_frame(&mut hs.ctrl_send, &ctrl).await;
                 if disconnect { break; }
             }
-            Some(fmsg) = file_rx.recv() => { let _ = write_frame(&mut file_send, &fmsg).await; }
             Some(cmsg) = clip_rx.recv() => { let _ = write_frame(&mut clip_send, &cmsg).await; }
         }
     }

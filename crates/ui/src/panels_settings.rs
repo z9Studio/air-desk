@@ -1,72 +1,13 @@
+use crate::primitives::{ButtonVariant, button, perm_pill, radio_option};
+use crate::text_input::TextInput;
+use crate::theme::theme;
+use crate::workspace_view::WorkspaceView;
 use gpui::{
     Context, Entity, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     div, px,
 };
 use rust_i18n::t;
 use vexel_core::{ThemePreference, VexelConfig};
-use vexel_proto::FileEntry;
-
-use crate::primitives::{ButtonVariant, button, perm_pill, radio_option};
-use crate::text_input::TextInput;
-use crate::theme::theme;
-use crate::workspace_view::WorkspaceView;
-
-/// Renders local shared files root (or invites opening remote files inside an active session).
-#[must_use]
-pub fn render_shared_files_panel(
-    entries: &[FileEntry],
-    cx: &Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let colors = theme(cx);
-    let mut card = div()
-        .p_4()
-        .rounded_xl()
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.surface)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_base()
-                .text_color(colors.foreground)
-                .child(t!("files.title").into_owned()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(t!("files.subtitle").into_owned()),
-        );
-
-    for entry in entries.iter().take(24) {
-        let prefix = if entry.is_dir { "📁 " } else { "📄 " };
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .bg(colors.background)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.foreground)
-                        .child(format!("{prefix}{}", entry.name)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(format!("{} B", entry.size_bytes)),
-                ),
-        );
-    }
-    card
-}
 
 /// Renders Permissions & Security settings.
 pub fn render_security_panel(
@@ -108,6 +49,15 @@ pub fn render_security_panel(
                 colors,
             )
             .on_click(cx.listener(|this, _, _, cx| this.toggle_keyboard_mouse(cx))),
+        )
+        .child(
+            perm_pill(
+                "sec-audio",
+                cfg.allow_audio,
+                t!("security.audio_label").into_owned(),
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_audio_perm(cx))),
         )
         .child(
             perm_pill(

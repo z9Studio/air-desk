@@ -7,7 +7,15 @@ use vexel_net::LanDiscovery;
 use vexel_proto::NodeIdentity;
 
 use crate::text_input::TextInput;
-use crate::workspace_view::{ActiveSection, WorkspaceView};
+use crate::workspace_view::WorkspaceView;
+
+/// Form inputs backing the `+ Add Computer` modal.
+pub struct AddPeerInputs {
+    pub peer_id: Entity<TextInput>,
+    pub alias: Entity<TextInput>,
+    pub endpoint: Entity<TextInput>,
+    pub mac_addr: Entity<TextInput>,
+}
 
 impl WorkspaceView {
     pub fn copy_peer_id(&mut self, cx: &mut Context<'_, Self>) {
@@ -23,16 +31,6 @@ impl WorkspaceView {
     pub fn toggle_connect_options(&mut self, cx: &mut Context<'_, Self>) {
         self.show_connect_options = !self.show_connect_options;
         cx.notify();
-    }
-
-    pub fn open_shared_files(&mut self, cx: &mut Context<'_, Self>) {
-        if let ActiveSection::Session(idx) = self.section
-            && let Some(sess) = self.sessions.get(idx).cloned()
-        {
-            sess.update(cx, crate::remote_session::RemoteSessionView::toggle_files);
-            return;
-        }
-        self.set_section(ActiveSection::SharedFiles, cx);
     }
 
     pub(crate) fn schedule_debounced_config_save(&mut self, cx: &mut Context<'_, Self>) {
@@ -232,4 +230,13 @@ pub(crate) fn init_inputs(config: &VexelConfig, cx: &mut Context<'_, WorkspaceVi
     let settings_pw =
         cx.new(|cx| TextInput::new(t!("settings.password_placeholder").into_owned(), cx).masked());
     (target, pw, alias, search, relay, settings_pw)
+}
+
+pub(crate) fn init_add_inputs(cx: &mut Context<'_, WorkspaceView>) -> AddPeerInputs {
+    AddPeerInputs {
+        peer_id: cx.new(|cx| TextInput::new("VX-XXXX-XXXX", cx)),
+        alias: cx.new(|cx| TextInput::new("Studio Mac / Windows PC", cx)),
+        endpoint: cx.new(|cx| TextInput::new(t!("connect.endpoint_placeholder").into_owned(), cx)),
+        mac_addr: cx.new(|cx| TextInput::new(t!("connect.mac_placeholder").into_owned(), cx)),
+    }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{PeerId, PublicIdentity};
+use crate::identity::PublicIdentity;
 
 /// Wire protocol version negotiated during QUIC handshake.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -15,6 +15,7 @@ pub enum StreamKind {
     Clipboard = 4,
     FileTransfer = 5,
     RelayTunnel = 6,
+    Audio = 7,
 }
 
 impl TryFrom<u8> for StreamKind {
@@ -28,9 +29,29 @@ impl TryFrom<u8> for StreamKind {
             4 => Ok(Self::Clipboard),
             5 => Ok(Self::FileTransfer),
             6 => Ok(Self::RelayTunnel),
+            7 => Ok(Self::Audio),
             other => Err(other),
         }
     }
+}
+
+/// Host monitor descriptor sent on control stream after authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub index: u8,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+/// Compressed PCM i16 audio packet streamed from host to client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPacket {
+    pub seq: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub lz4_i16_pcm: Vec<u8>,
 }
 
 /// Control-plane messages exchanged on the primary reliable bidirectional stream.
@@ -58,6 +79,13 @@ pub enum ControlMsg {
         screen_height: u32,
     },
     RequestKeyframe,
+    Monitors(Vec<MonitorInfo>),
+    SelectMonitor {
+        index: u8,
+    },
+    SetFps {
+        fps: u8,
+    },
     Ping {
         sent_us: u64,
     },
@@ -198,47 +226,4 @@ pub enum FileMsg {
     },
 }
 
-/// Signaling and zero-knowledge relay coordination messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RelayMsg {
-    Register {
-        identity: PublicIdentity,
-        listen_port: u16,
-        display_name: String,
-        timestamp_secs: i64,
-        signature: Vec<u8>,
-    },
-    RegisterAck {
-        accepted: bool,
-        observed_ip: String,
-    },
-    Lookup {
-        target: PeerId,
-    },
-    LookupResponse {
-        found: bool,
-        addrs: Vec<String>,
-        display_name: Option<String>,
-    },
-    BridgeRequest {
-        identity: PublicIdentity,
-        target: PeerId,
-        session_token: [u8; 16],
-        timestamp_secs: i64,
-        signature: Vec<u8>,
-    },
-    BridgeAccept {
-        identity: PublicIdentity,
-        session_token: [u8; 16],
-        timestamp_secs: i64,
-        signature: Vec<u8>,
-    },
-    BridgeIncoming {
-        from: PeerId,
-        session_token: [u8; 16],
-    },
-    BridgeReady {
-        ok: bool,
-        reason: Option<String>,
-    },
-}
+pub use crate::relay_wire::RelayMsg;

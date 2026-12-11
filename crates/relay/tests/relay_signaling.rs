@@ -33,6 +33,7 @@ async fn test_relay_signed_register_lookup_and_bridge() {
             password_hash: None,
             allow_keyboard_mouse: true,
             allow_clipboard: true,
+            allow_audio: false,
             file_root: temp.path().to_path_buf(),
             capturer_factory: Arc::new(|| Ok(Box::new(SyntheticCapturer::new(128, 96)))),
             injector_factory: Arc::new(|| Ok(Box::new(NoopInjector))),

@@ -23,6 +23,7 @@ fn start_test_host(
             password_hash: pw.map(|(_, h)| h),
             allow_keyboard_mouse: true,
             allow_clipboard: true,
+            allow_audio: false,
             file_root: root.to_path_buf(),
             capturer_factory: Arc::new(|| Ok(Box::new(SyntheticCapturer::new(160, 120)))),
             injector_factory: Arc::new(|| Ok(Box::new(NoopInjector))),

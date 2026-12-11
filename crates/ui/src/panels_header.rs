@@ -1,5 +1,5 @@
 use gpui::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use rust_i18n::t;
@@ -147,6 +147,9 @@ pub(crate) fn render_sidebar_footer(
         .gap_2p5()
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| this.open_shared_files(cx)))
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            this.handle_external_drop(paths, cx);
+        }))
         .child(icon_svg(
             "icons/paperclip.svg",
             16.0,

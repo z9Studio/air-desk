@@ -1,23 +1,27 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use quinn::Connection;
 use tokio::sync::mpsc;
 use vexel_core::{ConnectionTransport, CoreError, SessionMetrics};
-use vexel_media::TileDeltaDecoder;
-use vexel_proto::{ControlMsg, MAX_FRAME_BYTES, StreamKind, VideoPacket, decode_message};
+use vexel_media::{AudioPlayer, TileDeltaDecoder};
+use vexel_proto::{
+    AudioPacket, ControlMsg, MAX_FRAME_BYTES, StreamKind, VideoPacket, decode_message,
+};
 
 use crate::framed_io::read_stream_kind;
 use crate::session_client::{ClientEvent, RemoteFrame};
 
-/// Spawns concurrent QUIC datagram and uni-stream video receivers feeding `events_tx`.
+/// Spawns concurrent QUIC datagram and uni-stream video + audio receivers feeding `events_tx`.
 pub(crate) fn spawn_video_receivers(
     conn: &Connection,
     decoder: &Arc<Mutex<TileDeltaDecoder>>,
     events_tx: &async_channel::Sender<ClientEvent>,
     ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
     rtt_ms: &Arc<Mutex<f32>>,
+    audio_muted: &Arc<AtomicBool>,
     transport: ConnectionTransport,
 ) {
     let last_kf_req: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -52,25 +56,51 @@ pub(crate) fn spawn_video_receivers(
     let ctrl_uni = ctrl_tx.clone();
     let kf_uni = Arc::clone(&last_kf_req);
     let rtt_uni = Arc::clone(rtt_ms);
+    let muted_uni = Arc::clone(audio_muted);
     let conn_uni = conn.clone();
     tokio::spawn(async move {
         let mut last = Instant::now();
+        let mut audio_player: Option<AudioPlayer> = None;
+        let mut audio_init_tried = false;
         while let Ok(mut recv) = conn_uni.accept_uni().await {
-            if read_stream_kind(&mut recv).await == Ok(StreamKind::Video)
-                && let Ok(buf) = recv.read_to_end(MAX_FRAME_BYTES).await
-                && buf.len() > 4
-            {
-                handle_video_packet(
-                    &buf[4..],
-                    &dec_uni,
-                    &tx_uni,
-                    &ctrl_uni,
-                    &kf_uni,
-                    &rtt_uni,
-                    &mut last,
-                    transport,
-                )
-                .await;
+            let Ok(kind) = read_stream_kind(&mut recv).await else {
+                continue;
+            };
+            let Ok(buf) = recv.read_to_end(MAX_FRAME_BYTES).await else {
+                continue;
+            };
+            if buf.len() <= 4 {
+                continue;
+            }
+            match kind {
+                StreamKind::Video => {
+                    handle_video_packet(
+                        &buf[4..],
+                        &dec_uni,
+                        &tx_uni,
+                        &ctrl_uni,
+                        &kf_uni,
+                        &rtt_uni,
+                        &mut last,
+                        transport,
+                    )
+                    .await;
+                }
+                StreamKind::Audio => {
+                    if muted_uni.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if !audio_init_tried {
+                        audio_init_tried = true;
+                        audio_player = AudioPlayer::start_default().ok();
+                    }
+                    if let Some(player) = audio_player.as_ref()
+                        && let Ok(pkt) = decode_message::<AudioPacket>(&buf[4..])
+                    {
+                        player.push_packet(&pkt);
+                    }
+                }
+                _ => {}
             }
         }
     });

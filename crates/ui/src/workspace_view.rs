@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{Context, Entity, FocusHandle, RenderImage, Subscription, Window};
@@ -12,7 +13,7 @@ use crate::host_bridge::{start_host_listener, start_relay_agent};
 use crate::remote_session::RemoteSessionView;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{apply_theme, next_theme_preference};
-use crate::workspace_tasks::{init_inputs, spawn_lan_discovery};
+use crate::workspace_tasks::{AddPeerInputs, init_add_inputs, init_inputs, spawn_lan_discovery};
 
 /// Active navigation section inside `AirDesk`'s main workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +43,15 @@ pub struct WorkspaceView {
     pub(crate) section: ActiveSection,
     pub(crate) palette_open: bool,
     pub(crate) show_connect_options: bool,
+    pub(crate) add_modal_open: bool,
     pub(crate) toast: Option<String>,
     pub(crate) peers: Vec<PeerRecord>,
     pub(crate) filtered_peers: Vec<PeerRecord>,
     pub(crate) lan_peers: Vec<DiscoveredPeer>,
+    pub(crate) local_dir: PathBuf,
     pub(crate) local_files: Vec<FileEntry>,
+    pub(crate) selected_local_file: Option<String>,
+    pub(crate) selected_remote_file: Option<String>,
     pub(crate) search_query: String,
     pub(crate) target_input: Entity<TextInput>,
     pub(crate) password_input: Entity<TextInput>,
@@ -54,10 +59,11 @@ pub struct WorkspaceView {
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) relay_input: Entity<TextInput>,
     pub(crate) settings_password_input: Entity<TextInput>,
+    pub(crate) add_inputs: AddPeerInputs,
     pub(crate) sessions: Vec<Entity<RemoteSessionView>>,
     pub(crate) pending_drop_images: Vec<Arc<RenderImage>>,
     pub(crate) bounds_save_seq: u64,
-    _subscriptions: Vec<Subscription>,
+    pub(crate) subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceView {
@@ -87,6 +93,7 @@ impl WorkspaceView {
             relay_input,
             settings_password_input,
         ) = init_inputs(&config, cx);
+        let add_inputs = init_add_inputs(cx);
         let subscriptions = init_subscriptions(&target_input, &search_input, window, cx);
 
         let host_out = start_host_listener(&config, &config_store, &identity, &runtime);
@@ -96,8 +103,8 @@ impl WorkspaceView {
             .map_or(config.listen_port, |h| h.local_addr().port());
         let lan = spawn_lan_discovery(&identity, &config.device_name, listen_port, cx);
         let relay_stop = start_relay_agent(&config, &identity, listen_port, &runtime);
-        let file_root = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        let local_files = list_directory(&file_root).unwrap_or_default();
+        let local_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let local_files = list_directory(&local_dir).unwrap_or_default();
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -116,11 +123,15 @@ impl WorkspaceView {
             section: ActiveSection::Connect,
             palette_open: false,
             show_connect_options: false,
+            add_modal_open: false,
             toast: identity_warn,
             peers: Vec::new(),
             filtered_peers: Vec::new(),
             lan_peers: Vec::new(),
+            local_dir,
             local_files,
+            selected_local_file: None,
+            selected_remote_file: None,
             search_query: String::new(),
             target_input,
             password_input,
@@ -128,10 +139,11 @@ impl WorkspaceView {
             search_input,
             relay_input,
             settings_password_input,
+            add_inputs,
             sessions: Vec::new(),
             pending_drop_images: Vec::new(),
             bounds_save_seq: 0,
-            _subscriptions: subscriptions,
+            subscriptions,
         };
         view.refresh_peers(cx);
         view
