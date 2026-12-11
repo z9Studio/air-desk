@@ -67,7 +67,7 @@ pub fn render_lan_panel(
                 .child(
                     button(
                         ("lan-conn", idx),
-                        t!("connect.connect_btn").into_owned(),
+                        t!("connect.card_connect_btn").into_owned(),
                         ButtonVariant::Primary,
                         false,
                         colors,

@@ -57,6 +57,16 @@ pub(crate) fn render_session_toolbar(
                 )
                 .child(
                     button(
+                        "sess-clip",
+                        t!("session.push_clip").into_owned(),
+                        ButtonVariant::Ghost,
+                        false,
+                        colors,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.push_clipboard(cx))),
+                )
+                .child(
+                    button(
                         "sess-files",
                         t!("session.files").into_owned(),
                         ButtonVariant::Ghost,
@@ -100,4 +110,20 @@ pub(crate) fn render_files_drawer(
         );
     }
     list
+}
+
+/// Renders centered status text before the first remote frame arrives.
+pub(crate) fn render_session_placeholder(
+    status: String,
+    colors: crate::theme::ThemeColors,
+) -> gpui::AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(colors.muted_foreground)
+        .child(status)
+        .into_any_element()
 }

@@ -84,21 +84,21 @@ fn render_palette_actions(
         )
         .child(section_cmd(
             "cmd-lan",
-            t!("sidebar.lan").into_owned(),
+            t!("sidebar.team_lan").into_owned(),
             ActiveSection::Lan,
             colors,
             cx,
         ))
         .child(section_cmd(
             "cmd-ab",
-            t!("sidebar.address_book").into_owned(),
+            t!("sidebar.recent").into_owned(),
             ActiveSection::AddressBook,
             colors,
             cx,
         ))
         .child(section_cmd(
             "cmd-settings",
-            t!("sidebar.settings").into_owned(),
+            t!("sidebar.preferences").into_owned(),
             ActiveSection::Settings,
             colors,
             cx,

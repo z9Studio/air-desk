@@ -8,11 +8,12 @@ use tokio::sync::Notify;
 use vexel_core::CoreError;
 use vexel_media::capture::ScreenCapturer;
 use vexel_media::input::InputInjector;
-use vexel_proto::{ControlMsg, NodeIdentity, PROTOCOL_VERSION, StreamKind, identity::ct_eq_32};
+use vexel_proto::{ControlMsg, NodeIdentity, StreamKind};
 
+use crate::client_handshake::authenticate_host_client;
 use crate::framed_io::{read_frame, read_stream_kind, write_frame};
 use crate::host_loops::{spawn_aux_streams, spawn_video_loop};
-use crate::tls::{NodeTlsMaterial, identity_binding_payload};
+use crate::tls::NodeTlsMaterial;
 
 /// Factory closures allowing real OS capture/input in production and synthetic mocks in tests.
 pub type CapturerFactory =
@@ -28,6 +29,8 @@ pub struct HostConfig {
     pub target_fps: u8,
     pub password_salt: Option<[u8; 16]>,
     pub password_hash: Option<[u8; 32]>,
+    pub allow_keyboard_mouse: bool,
+    pub allow_clipboard: bool,
     pub file_root: PathBuf,
     pub capturer_factory: CapturerFactory,
     pub injector_factory: InjectorFactory,
@@ -38,6 +41,8 @@ pub struct HostServer {
     local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     notify_stop: Arc<Notify>,
+    allow_keyboard_mouse: Arc<AtomicBool>,
+    allow_clipboard: Arc<AtomicBool>,
 }
 
 impl HostServer {
@@ -53,8 +58,12 @@ impl HostServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let notify_stop = Arc::new(Notify::new());
+        let allow_km = Arc::new(AtomicBool::new(config.allow_keyboard_mouse));
+        let allow_clip = Arc::new(AtomicBool::new(config.allow_clipboard));
         let shutdown_bg = Arc::clone(&shutdown);
         let notify_bg = Arc::clone(&notify_stop);
+        let km_bg = Arc::clone(&allow_km);
+        let clip_bg = Arc::clone(&allow_clip);
         let tls_digest = tls.cert_digest;
 
         handle.spawn(async move {
@@ -67,9 +76,11 @@ impl HostServer {
                             break;
                         }
                         let cfg = config.clone();
+                        let km = Arc::clone(&km_bg);
+                        let clip = Arc::clone(&clip_bg);
                         tokio::spawn(async move {
                             if let Ok(conn) = conn_fut.await
-                                && let Err(err) = handle_connection(conn, tls_digest, cfg).await
+                                && let Err(err) = handle_connection(conn, tls_digest, cfg, km, clip).await
                             {
                                 tracing::warn!(%err, "host session ended with error");
                             }
@@ -84,7 +95,16 @@ impl HostServer {
             local_addr,
             shutdown,
             notify_stop,
+            allow_keyboard_mouse: allow_km,
+            allow_clipboard: allow_clip,
         })
+    }
+
+    /// Updates live input and clipboard permissions for active and future sessions.
+    pub fn set_permissions(&self, keyboard_mouse: bool, clipboard: bool) {
+        self.allow_keyboard_mouse
+            .store(keyboard_mouse, Ordering::Release);
+        self.allow_clipboard.store(clipboard, Ordering::Release);
     }
 
     /// Returns the actual bound socket address.
@@ -110,6 +130,8 @@ async fn handle_connection(
     conn: Connection,
     tls_cert_digest: [u8; 32],
     cfg: HostConfig,
+    allow_keyboard_mouse: Arc<AtomicBool>,
+    allow_clipboard: Arc<AtomicBool>,
 ) -> Result<(), CoreError> {
     let (mut ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
@@ -121,58 +143,32 @@ async fn handle_connection(
         ));
     }
 
-    let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(|err| CoreError::Network(err.to_string()))?;
-    let payload = identity_binding_payload(PROTOCOL_VERSION, &tls_cert_digest, &nonce);
-    let hello = ControlMsg::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        identity: cfg.identity.public_identity(),
-        display_name: cfg.display_name.clone(),
-        tls_cert_digest,
-        nonce,
-        signature: cfg.identity.sign(&payload),
-    };
-    write_frame(&mut ctrl_send, &hello).await?;
-
-    let require_password = cfg.password_hash.is_some();
-    let salt = cfg.password_salt.unwrap_or([0u8; 16]);
-    write_frame(
+    authenticate_host_client(
         &mut ctrl_send,
-        &ControlMsg::AuthChallenge {
-            salt,
-            require_password,
-        },
+        &mut ctrl_recv,
+        tls_cert_digest,
+        &cfg.identity,
+        &cfg.display_name,
+        cfg.password_salt,
+        cfg.password_hash,
     )
     .await?;
 
-    let auth_ok = match read_frame::<ControlMsg>(&mut ctrl_recv).await? {
-        Some(ControlMsg::AuthRequest { password_digest }) => {
-            match (cfg.password_hash, password_digest) {
-                (None, _) => true,
-                (Some(expected), Some(got)) => ct_eq_32(&expected, &got),
-                (Some(_), None) => false,
-            }
-        }
-        _ => false,
-    };
-
     let capturer = (cfg.capturer_factory)()?;
     let (screen_w, screen_h) = capturer.dimensions();
+    let (input_w, input_h) = capturer.logical_dimensions();
     let (origin_x, origin_y) = capturer.origin();
 
     write_frame(
         &mut ctrl_send,
         &ControlMsg::AuthResult {
-            accepted: auth_ok,
-            reason: (!auth_ok).then(|| "invalid access password".to_owned()),
+            accepted: true,
+            reason: None,
             screen_width: screen_w,
             screen_height: screen_h,
         },
     )
     .await?;
-    if !auth_ok {
-        return Err(CoreError::Network("authentication failed".to_owned()));
-    }
 
     let fps = Arc::new(AtomicU8::new(cfg.target_fps.clamp(5, 120)));
     let force_keyframe = Arc::new(AtomicBool::new(true));
@@ -191,17 +187,16 @@ async fn handle_connection(
         cfg.file_root.clone(),
         origin_x,
         origin_y,
-        screen_w,
-        screen_h,
+        input_w,
+        input_h,
+        allow_keyboard_mouse,
+        allow_clipboard,
         Arc::clone(&session_alive),
     );
 
     while let Some(msg) = read_frame::<ControlMsg>(&mut ctrl_recv).await? {
         match msg {
             ControlMsg::RequestKeyframe => force_keyframe.store(true, Ordering::Release),
-            ControlMsg::SetTargetFps { fps: next } => {
-                fps.store(next.clamp(5, 120), Ordering::Release);
-            }
             ControlMsg::Ping { sent_us } => {
                 write_frame(&mut ctrl_send, &ControlMsg::Pong { sent_us }).await?;
             }

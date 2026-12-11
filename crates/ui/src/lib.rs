@@ -4,12 +4,18 @@ rust_i18n::i18n!("../../assets/locales", fallback = "en");
 
 pub mod assets;
 pub mod command_palette;
+pub mod device_art;
+pub mod device_previews;
 pub mod host_bridge;
 pub mod i18n;
 pub mod panels;
 pub mod panels_book;
+pub mod panels_cards;
 pub mod panels_connect;
+pub mod panels_header;
 pub mod panels_lan;
+pub mod panels_settings;
+pub mod panels_sidebar;
 pub mod primitives;
 pub mod remote_canvas;
 pub mod remote_session;
@@ -18,6 +24,7 @@ pub mod text_input;
 pub mod theme;
 pub mod workspace_connect;
 pub mod workspace_render;
+pub mod workspace_tasks;
 pub mod workspace_view;
 
 pub use assets::EmbeddedAssets;

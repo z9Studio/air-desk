@@ -1,20 +1,21 @@
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, div, uniform_list,
 };
 use rust_i18n::t;
-use vexel_core::{ThemePreference, VexelConfig, format_unix_timestamp};
+use vexel_core::format_unix_timestamp;
 
-use crate::primitives::{ButtonVariant, button, radio_option};
+use crate::primitives::{ButtonVariant, button};
 use crate::remote_session::RemoteSessionView;
 use crate::text_input::TextInput;
 use crate::theme::theme;
 use crate::workspace_view::WorkspaceView;
 
-/// Renders the fuzzy-searchable SQLite address book.
+/// Renders the fuzzy-searchable SQLite address book (or Favorites when `favorites_only`).
 pub fn render_address_book(
     all_empty: bool,
     filtered_count: usize,
+    favorites_only: bool,
     search_input: &Entity<TextInput>,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
@@ -35,11 +36,20 @@ pub fn render_address_book(
             .into_any_element()
     } else {
         uniform_list(
-            "peers-list",
+            if favorites_only {
+                "fav-list"
+            } else {
+                "peers-list"
+            },
             filtered_count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let colors = theme(cx);
-                this.filtered_peers()[range]
+                let slice: Vec<_> = if favorites_only {
+                    this.favorite_peers()
+                } else {
+                    this.filtered_peers().iter().collect()
+                };
+                slice[range]
                     .iter()
                     .map(|p| render_peer_row(p, colors, cx))
                     .collect()
@@ -80,7 +90,7 @@ fn render_peer_row(
             .justify_between()
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded_xl()
             .border_1()
             .border_color(colors.border)
             .bg(colors.surface)
@@ -113,14 +123,12 @@ fn render_peer_row(
                             p.pinned,
                             colors,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_pin(id, cx);
-                        })),
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(id, cx))),
                     )
                     .child(
                         button(
                             ("ab-conn", uid),
-                            t!("connect.connect_btn").into_owned(),
+                            t!("connect.card_connect_btn").into_owned(),
                             ButtonVariant::Primary,
                             false,
                             colors,
@@ -130,102 +138,11 @@ fn render_peer_row(
                         })),
                     )
                     .child(
-                        button(("ab-del", uid), "✕", ButtonVariant::Ghost, false, colors).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.delete_peer(id, cx);
-                            }),
-                        ),
+                        button(("ab-del", uid), "✕", ButtonVariant::Ghost, false, colors)
+                            .on_click(cx.listener(move |this, _, _, cx| this.delete_peer(id, cx))),
                     ),
             ),
     )
-}
-
-/// Renders settings (theme and relay address).
-pub fn render_settings(
-    cfg: &VexelConfig,
-    relay_input: &Entity<TextInput>,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement {
-    let colors = theme(cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .max_w(px(420.0))
-        .child(
-            div()
-                .text_base()
-                .text_color(colors.foreground)
-                .child(t!("settings.title").into_owned()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("settings.theme_label").into_owned()),
-                )
-                .child(
-                    radio_option(
-                        "theme-system",
-                        cfg.theme == ThemePreference::System,
-                        t!("theme.system").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_theme(ThemePreference::System, cx);
-                    })),
-                )
-                .child(
-                    radio_option(
-                        "theme-light",
-                        cfg.theme == ThemePreference::Light,
-                        t!("theme.light").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_theme(ThemePreference::Light, cx);
-                    })),
-                )
-                .child(
-                    radio_option(
-                        "theme-dark",
-                        cfg.theme == ThemePreference::Dark,
-                        t!("theme.dark").into_owned(),
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_theme(ThemePreference::Dark, cx);
-                    })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(t!("settings.relay_label").into_owned()),
-                )
-                .child(relay_input.clone())
-                .child(
-                    button(
-                        "save-relay",
-                        t!("settings.save_btn").into_owned(),
-                        ButtonVariant::Primary,
-                        false,
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.save_relay_setting(cx))),
-                ),
-        )
 }
 
 /// Renders the active remote session entity view.

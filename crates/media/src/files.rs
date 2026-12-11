@@ -1,5 +1,5 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -9,11 +9,18 @@ use vexel_proto::FileEntry;
 /// Default chunk size for streamed file transfers (256 KiB).
 pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 
-/// Resolves `requested` safely inside `root`, rejecting `..` traversal outside `root`.
+/// Resolves `requested` safely inside `root`, rejecting `..` and symlink escapes outside `root`.
 pub fn resolve_safe_path(root: &Path, requested: &str) -> Result<PathBuf, CoreError> {
+    let canon_root = fs::canonicalize(root).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed to canonicalize root {}: {err}",
+            root.display()
+        ))
+    })?;
+
     let trimmed = requested.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
-        return Ok(root.to_path_buf());
+        return Ok(canon_root);
     }
 
     let mut clean = PathBuf::new();
@@ -35,7 +42,42 @@ pub fn resolve_safe_path(root: &Path, requested: &str) -> Result<PathBuf, CoreEr
             }
         }
     }
-    Ok(root.join(clean))
+
+    let joined = canon_root.join(&clean);
+    if joined.exists() {
+        let canon = fs::canonicalize(&joined)
+            .map_err(|err| CoreError::Storage(format!("failed to resolve path: {err}")))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(CoreError::Validation(
+                "symlink escape outside root directory is forbidden".to_owned(),
+            ));
+        }
+        return Ok(canon);
+    }
+
+    // For new files/dirs not yet created, validate nearest existing ancestor without following symlinks on leaf.
+    if let Ok(meta) = fs::symlink_metadata(&joined)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::Validation(
+            "dangling symlink target is forbidden".to_owned(),
+        ));
+    }
+    let mut ancestor = joined.parent();
+    while let Some(dir) = ancestor {
+        if dir.exists() {
+            let canon_parent = fs::canonicalize(dir)
+                .map_err(|err| CoreError::Storage(format!("failed to resolve parent: {err}")))?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(CoreError::Validation(
+                    "symlink parent outside root directory is forbidden".to_owned(),
+                ));
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(joined)
 }
 
 /// Lists entries in a directory sorted folders-first, then alphabetically.
@@ -93,46 +135,29 @@ pub fn file_digest_blake3(path: &Path) -> Result<(u64, String), CoreError> {
     Ok((total, hasher.finalize().to_hex().to_string()))
 }
 
-/// Reads a bounded chunk from `path` at `offset`.
-pub fn read_file_chunk(path: &Path, offset: u64, max_len: usize) -> Result<Vec<u8>, CoreError> {
-    let mut file = File::open(path)
-        .map_err(|err| CoreError::Storage(format!("open {} failed: {err}", path.display())))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| CoreError::Storage(err.to_string()))?;
-    let mut buf = vec![0u8; max_len];
-    let n = file
-        .read(&mut buf)
-        .map_err(|err| CoreError::Storage(err.to_string()))?;
-    buf.truncate(n);
-    Ok(buf)
-}
-
-/// Writes a chunk at `offset`, creating parent directories and file if absent.
-pub fn write_file_chunk(path: &Path, offset: u64, data: &[u8]) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| CoreError::Storage(err.to_string()))?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(offset == 0)
-        .open(path)
-        .map_err(|err| CoreError::Storage(format!("write {} failed: {err}", path.display())))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| CoreError::Storage(err.to_string()))?;
-    file.write_all(data)
-        .map_err(|err| CoreError::Storage(err.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_resolve_safe_path_blocks_traversal() {
-        let root = Path::new("/tmp/vexel-root");
-        assert!(resolve_safe_path(root, "../../etc/passwd").is_err());
-        let ok = resolve_safe_path(root, "docs/hello.txt").expect("safe");
-        assert_eq!(ok, root.join("docs/hello.txt"));
+    fn test_resolve_safe_path_blocks_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"secret").expect("write secret");
+
+        assert!(resolve_safe_path(dir.path(), "../../etc/passwd").is_err());
+
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).expect("mkdir");
+        fs::write(docs.join("hello.txt"), b"ok").expect("write ok");
+        let ok = resolve_safe_path(dir.path(), "docs/hello.txt").expect("safe");
+        assert_eq!(ok, fs::canonicalize(docs.join("hello.txt")).expect("canon"));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).expect("symlink");
+            assert!(resolve_safe_path(dir.path(), "escape/secret.txt").is_err());
+        }
     }
 }

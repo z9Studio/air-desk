@@ -3,7 +3,10 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use quinn::{Connection, RecvStream, SendStream};
 use vexel_core::CoreError;
-use vexel_proto::{ControlMsg, PROTOCOL_VERSION, PeerId, StreamKind, hash_password};
+use vexel_proto::{
+    ControlMsg, NodeIdentity, PROTOCOL_VERSION, PeerId, StreamKind, hash_password,
+    identity::ct_eq_32,
+};
 
 use crate::framed_io::{read_frame, write_frame, write_stream_kind};
 use crate::tls::identity_binding_payload;
@@ -108,4 +111,63 @@ pub(crate) async fn perform_handshake(
         screen_width,
         screen_height,
     })
+}
+
+pub(crate) async fn authenticate_host_client(
+    ctrl_send: &mut SendStream,
+    ctrl_recv: &mut RecvStream,
+    tls_cert_digest: [u8; 32],
+    identity: &NodeIdentity,
+    display_name: &str,
+    password_salt: Option<[u8; 16]>,
+    password_hash: Option<[u8; 32]>,
+) -> Result<(), CoreError> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|err| CoreError::Network(err.to_string()))?;
+    let payload = identity_binding_payload(PROTOCOL_VERSION, &tls_cert_digest, &nonce);
+    let hello = ControlMsg::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        identity: identity.public_identity(),
+        display_name: display_name.to_owned(),
+        tls_cert_digest,
+        nonce,
+        signature: identity.sign(&payload),
+    };
+    write_frame(ctrl_send, &hello).await?;
+
+    let salt = password_salt.unwrap_or([0u8; 16]);
+    write_frame(
+        ctrl_send,
+        &ControlMsg::AuthChallenge {
+            salt,
+            require_password: password_hash.is_some(),
+        },
+    )
+    .await?;
+
+    let auth_ok = match read_frame::<ControlMsg>(ctrl_recv).await? {
+        Some(ControlMsg::AuthRequest { password_digest }) => {
+            match (password_hash, password_digest) {
+                (None, _) => true,
+                (Some(expected), Some(got)) => ct_eq_32(&expected, &got),
+                (Some(_), None) => false,
+            }
+        }
+        _ => false,
+    };
+
+    if !auth_ok {
+        write_frame(
+            ctrl_send,
+            &ControlMsg::AuthResult {
+                accepted: false,
+                reason: Some("invalid access password".to_owned()),
+                screen_width: 0,
+                screen_height: 0,
+            },
+        )
+        .await?;
+        return Err(CoreError::Network("authentication failed".to_owned()));
+    }
+    Ok(())
 }

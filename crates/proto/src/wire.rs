@@ -58,9 +58,6 @@ pub enum ControlMsg {
         screen_height: u32,
     },
     RequestKeyframe,
-    SetTargetFps {
-        fps: u8,
-    },
     Ping {
         sent_us: u64,
     },
@@ -224,11 +221,20 @@ pub enum RelayMsg {
         display_name: Option<String>,
     },
     BridgeRequest {
-        from: PeerId,
+        identity: PublicIdentity,
         target: PeerId,
         session_token: [u8; 16],
+        timestamp_secs: i64,
+        signature: Vec<u8>,
     },
     BridgeAccept {
+        identity: PublicIdentity,
+        session_token: [u8; 16],
+        timestamp_secs: i64,
+        signature: Vec<u8>,
+    },
+    BridgeIncoming {
+        from: PeerId,
         session_token: [u8; 16],
     },
     BridgeReady {

@@ -1,6 +1,7 @@
 use gpui::{
-    Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    px,
 };
 
 use crate::theme::theme;
@@ -12,10 +13,12 @@ pub enum TextInputEvent {
     Submit,
 }
 
-/// Lightweight pure-GPUI single-line text input.
+/// Lightweight pure-GPUI single-line text input with paste, masking, and borderless mode.
 pub struct TextInput {
     value: String,
     placeholder: SharedString,
+    masked: bool,
+    borderless: bool,
     focus_handle: FocusHandle,
 }
 
@@ -25,8 +28,24 @@ impl TextInput {
         Self {
             value: String::new(),
             placeholder: placeholder.into(),
+            masked: false,
+            borderless: false,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// Masks entered characters when displaying passwords.
+    #[must_use]
+    pub const fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// Removes outer frame border when embedded inside a pill search container.
+    #[must_use]
+    pub const fn borderless(mut self) -> Self {
+        self.borderless = true;
+        self
     }
 
     /// Returns the current text value.
@@ -53,6 +72,23 @@ impl TextInput {
 
         if key == "enter" {
             cx.emit(TextInputEvent::Submit);
+            return;
+        }
+        if cmd_or_ctrl && key == "v" {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                let clean: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                if !clean.is_empty() {
+                    self.value.push_str(&clean);
+                    cx.emit(TextInputEvent::Change);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if cmd_or_ctrl && key == "c" && !self.masked && !self.value.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
             return;
         }
         if key == "backspace" {
@@ -102,10 +138,17 @@ impl Render for TextInput {
         let is_empty = self.value.is_empty();
         let display_text = if is_empty {
             self.placeholder.clone()
-        } else if focused {
-            SharedString::from(format!("{}|", self.value))
         } else {
-            SharedString::from(self.value.clone())
+            let shown = if self.masked {
+                "•".repeat(self.value.chars().count())
+            } else {
+                self.value.clone()
+            };
+            if focused {
+                SharedString::from(format!("{shown}|"))
+            } else {
+                SharedString::from(shown)
+            }
         };
         let text_color = if is_empty {
             colors.muted_foreground
@@ -113,20 +156,24 @@ impl Render for TextInput {
             colors.foreground
         };
 
-        div()
+        let mut root = div()
             .track_focus(&self.focus_handle)
             .w_full()
-            .min_h(px(34.0))
-            .px_3()
+            .px_2p5()
             .py_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(border_color)
-            .bg(colors.surface)
             .text_sm()
             .text_color(text_color)
             .cursor_text()
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(display_text)
+            .child(display_text);
+        if !self.borderless {
+            root = root
+                .min_h(px(34.0))
+                .rounded_md()
+                .border_1()
+                .border_color(border_color)
+                .bg(colors.surface);
+        }
+        root
     }
 }

@@ -1,23 +1,44 @@
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
+use parking_lot::Mutex;
 use quinn::{Connection, Endpoint};
+use tokio::sync::Notify;
 use vexel_core::CoreError;
-use vexel_proto::{NodeIdentity, PeerId, RelayMsg, StreamKind};
+use vexel_proto::{NodeIdentity, PeerId, RelayMsg, StreamKind, random_bytes};
 
 use crate::framed_io::{read_frame, write_frame, write_stream_kind};
-use crate::tls::build_client_config;
+use crate::relay_tunnel::{
+    accept_and_bridge, await_bridge_ready, bind_loopback_udp, now_epoch_secs, send_signed_register,
+    spawn_udp_bridge,
+};
+pub use crate::relay_tunnel::{
+    relay_bridge_accept_payload, relay_bridge_request_payload, relay_register_payload,
+};
+use crate::tls::{ObservedCertDigest, build_client_config};
 
 /// Signaling and fallback relay client connecting to a `vexel-relay` server over QUIC.
+#[derive(Clone)]
 pub struct RelayClient {
     endpoint: Endpoint,
     relay_addr: SocketAddr,
+    observed_digest: ObservedCertDigest,
+    pinned_cert: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl RelayClient {
-    /// Creates a QUIC client pointing at `relay_addr`.
+    /// Creates a QUIC client pointing at `relay_addr` with TOFU TLS certificate pinning.
     pub fn new(relay_addr: SocketAddr) -> Result<Self, CoreError> {
-        let (client_cfg, _) = build_client_config()?;
+        Self::new_pinned(relay_addr, None)
+    }
+
+    /// Creates a QUIC client pointing at `relay_addr` with an optional pre-pinned TLS BLAKE3 digest.
+    pub fn new_pinned(
+        relay_addr: SocketAddr,
+        pinned_cert: Option<[u8; 32]>,
+    ) -> Result<Self, CoreError> {
+        let (client_cfg, observed_digest) = build_client_config()?;
         let bind_addr: SocketAddr = if relay_addr.is_ipv6() {
             "[::]:0"
         } else {
@@ -32,6 +53,8 @@ impl RelayClient {
         Ok(Self {
             endpoint,
             relay_addr,
+            observed_digest,
+            pinned_cert: Arc::new(Mutex::new(pinned_cert)),
         })
     }
 
@@ -48,17 +71,7 @@ impl RelayClient {
             .await
             .map_err(|err| CoreError::Network(err.to_string()))?;
         write_stream_kind(&mut send, StreamKind::Control).await?;
-
-        let ts = now_epoch_secs();
-        let payload = relay_register_payload(identity.peer_id(), listen_port, ts);
-        let msg = RelayMsg::Register {
-            identity: identity.public_identity(),
-            listen_port,
-            display_name: display_name.to_owned(),
-            timestamp_secs: ts,
-            signature: identity.sign(&payload),
-        };
-        write_frame(&mut send, &msg).await?;
+        send_signed_register(&mut send, identity, listen_port, display_name).await?;
         let _ = send.finish();
 
         match read_frame::<RelayMsg>(&mut recv).await? {
@@ -73,6 +86,62 @@ impl RelayClient {
                 "unexpected response during relay registration".to_owned(),
             )),
         }
+    }
+
+    /// Keeps host registration alive on a 45s heartbeat and accepts incoming relay bridge tunnels.
+    pub async fn run_host_relay_loop(
+        &self,
+        identity: NodeIdentity,
+        listen_port: u16,
+        display_name: String,
+        host_local_port: u16,
+        shutdown: Arc<Notify>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<(), CoreError> {
+        let conn = self.connect_relay().await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|err| CoreError::Network(err.to_string()))?;
+        write_stream_kind(&mut send, StreamKind::Control).await?;
+        send_signed_register(&mut send, &identity, listen_port, &display_name).await?;
+
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(45));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                () = shutdown.notified() => break,
+                _ = heartbeat.tick() => {
+                    if send_signed_register(&mut send, &identity, listen_port, &display_name).await.is_err() {
+                        break;
+                    }
+                }
+                msg = read_frame::<RelayMsg>(&mut recv) => {
+                    match msg {
+                        Ok(Some(RelayMsg::BridgeIncoming { session_token, .. })) => {
+                            let relay_addr = self.relay_addr;
+                            let pinned = *self.pinned_cert.lock();
+                            let id = identity.clone();
+                            let rt = handle.clone();
+                            handle.spawn(async move {
+                                let _ = accept_and_bridge(
+                                    relay_addr,
+                                    pinned,
+                                    &id,
+                                    session_token,
+                                    host_local_port,
+                                    &rt,
+                                )
+                                .await;
+                            });
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Queries the relay server for known direct addresses of `target`.
@@ -105,68 +174,73 @@ impl RelayClient {
         }
     }
 
-    /// Opens an opaque byte-relay bi-stream through `vexel-relay` to `target`.
-    pub async fn open_bridge_stream(
+    /// Opens a signed zero-knowledge relay tunnel and exposes it as a local loopback UDP proxy.
+    pub async fn open_bridge_proxy(
         &self,
-        from: &PeerId,
+        identity: &NodeIdentity,
+        target: &PeerId,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<SocketAddr, CoreError> {
+        let session_token = random_bytes::<16>()?;
+        let (send, recv) = self
+            .open_bridge_stream(identity, target, session_token)
+            .await?;
+        let (udp, proxy_addr) = bind_loopback_udp().await?;
+        spawn_udp_bridge(send, recv, udp, None, handle);
+        Ok(proxy_addr)
+    }
+
+    async fn open_bridge_stream(
+        &self,
+        identity: &NodeIdentity,
         target: &PeerId,
         session_token: [u8; 16],
     ) -> Result<(quinn::SendStream, quinn::RecvStream), CoreError> {
         let conn = self.connect_relay().await?;
-        let (mut send, mut recv) = conn
+        let (mut send, recv) = conn
             .open_bi()
             .await
             .map_err(|err| CoreError::Network(err.to_string()))?;
         write_stream_kind(&mut send, StreamKind::RelayTunnel).await?;
+        let ts = now_epoch_secs();
+        let payload = relay_bridge_request_payload(identity.peer_id(), target, &session_token, ts);
         write_frame(
             &mut send,
             &RelayMsg::BridgeRequest {
-                from: from.clone(),
+                identity: identity.public_identity(),
                 target: target.clone(),
                 session_token,
+                timestamp_secs: ts,
+                signature: identity.sign(&payload),
             },
         )
         .await?;
-
-        match read_frame::<RelayMsg>(&mut recv).await? {
-            Some(RelayMsg::BridgeReady { ok: true, .. }) => Ok((send, recv)),
-            Some(RelayMsg::BridgeReady {
-                ok: false, reason, ..
-            }) => Err(CoreError::Network(
-                reason.unwrap_or_else(|| "relay bridge refused".to_owned()),
-            )),
-            _ => Err(CoreError::Network(
-                "unexpected relay bridge response".to_owned(),
-            )),
-        }
+        await_bridge_ready(send, recv).await
     }
 
-    async fn connect_relay(&self) -> Result<Connection, CoreError> {
-        self.endpoint
+    pub(crate) async fn connect_relay(&self) -> Result<Connection, CoreError> {
+        let fut = self
+            .endpoint
             .connect(self.relay_addr, "vexel.relay")
-            .map_err(|err| CoreError::Network(format!("relay connect failed: {err}")))?
+            .map_err(|err| CoreError::Network(format!("relay connect failed: {err}")))?;
+        let conn = tokio::time::timeout(Duration::from_secs(8), fut)
             .await
-            .map_err(|err| CoreError::Network(format!("relay handshake failed: {err}")))
+            .map_err(|_| CoreError::Network("relay connection timed out (8s)".to_owned()))?
+            .map_err(|err| CoreError::Network(format!("relay handshake failed: {err}")))?;
+
+        let observed = (*self.observed_digest.lock())
+            .ok_or_else(|| CoreError::Network("missing observed relay certificate".to_owned()))?;
+        let mut pin = self.pinned_cert.lock();
+        if let Some(expected) = *pin {
+            if expected != observed {
+                conn.close(0u32.into(), b"cert mismatch");
+                return Err(CoreError::Network(
+                    "relay TLS certificate mismatch (potential MITM)".to_owned(),
+                ));
+            }
+        } else {
+            *pin = Some(observed);
+        }
+        Ok(conn)
     }
-}
-
-/// Canonical payload signed by hosts when registering on a relay server.
-#[must_use]
-pub fn relay_register_payload(peer_id: &PeerId, listen_port: u16, timestamp_secs: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(b"vexel-relay-reg-v1:");
-    out.extend_from_slice(peer_id.as_str().as_bytes());
-    out.extend_from_slice(&listen_port.to_le_bytes());
-    out.extend_from_slice(&timestamp_secs.to_le_bytes());
-    out
-}
-
-fn now_epoch_secs() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-    .unwrap_or(0)
 }

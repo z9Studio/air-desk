@@ -7640,6 +7640,7 @@ dependencies = [
  "enigo",
  "image",
  "lz4_flex",
+ "tempfile",
  "vexel-core",
  "vexel-proto",
  "xcap",
@@ -7685,15 +7686,19 @@ name = "vexel-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "blake3",
  "parking_lot",
  "quinn",
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "vexel-core",
+ "vexel-media",
  "vexel-net",
  "vexel-proto",
 ]
@@ -7702,7 +7707,6 @@ dependencies = [
 name = "vexel-ui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-channel 2.5.0",
  "dirs 6.0.0",
  "gpui",
@@ -7711,7 +7715,7 @@ dependencies = [
  "rust-embed",
  "rust-i18n",
  "smallvec",
- "tracing",
+ "tokio",
  "vexel-core",
  "vexel-infra",
  "vexel-media",

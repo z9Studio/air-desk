@@ -4,6 +4,9 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, Verifying
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::crypto::ct_eq_32;
+use crate::crypto::{decode_hex, encode_hex};
+
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Errors raised during identity verification or wire serialization.
@@ -132,19 +135,14 @@ impl NodeIdentity {
 
     /// Parses a 64-character hex seed string.
     pub fn from_seed_hex(hex_str: &str) -> Result<Self, ProtoError> {
-        let bytes = decode_hex_32(hex_str.trim())?;
+        let bytes: [u8; 32] = decode_hex(hex_str.trim())?;
         Ok(Self::from_seed(&bytes))
     }
 
     /// Exports the 32-byte seed as lowercase hex for encrypted/local config storage.
     #[must_use]
     pub fn seed_hex(&self) -> String {
-        let mut out = String::with_capacity(64);
-        for byte in self.signing_key.to_bytes() {
-            use fmt::Write as _;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        out
+        encode_hex(&self.signing_key.to_bytes())
     }
 
     /// Returns the derived [`PeerId`].
@@ -175,41 +173,6 @@ impl fmt::Debug for NodeIdentity {
             .field("peer_id", &self.peer_id)
             .finish_non_exhaustive()
     }
-}
-
-/// Computes a salted BLAKE3 password verifier.
-#[must_use]
-pub fn hash_password(password: &str, salt: &[u8; 16]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"vexel-pw-v1:");
-    hasher.update(salt);
-    hasher.update(password.as_bytes());
-    *hasher.finalize().as_bytes()
-}
-
-/// Constant-time comparison of two 32-byte digests.
-#[must_use]
-pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn decode_hex_32(input: &str) -> Result<[u8; 32], ProtoError> {
-    if input.len() != 64 {
-        return Err(ProtoError::Crypto("seed hex must be 64 chars".to_owned()));
-    }
-    let mut out = [0u8; 32];
-    let (chunks, _) = input.as_bytes().as_chunks::<2>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let pair = std::str::from_utf8(chunk)
-            .map_err(|_| ProtoError::Crypto("non-utf8 hex seed".to_owned()))?;
-        out[i] = u8::from_str_radix(pair, 16)
-            .map_err(|_| ProtoError::Crypto("invalid hex digit in seed".to_owned()))?;
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

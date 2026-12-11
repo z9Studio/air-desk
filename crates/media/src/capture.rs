@@ -14,6 +14,9 @@ pub struct CapturedFrame {
 /// Abstract screen capture source (OS monitor or headless synthetic frame generator).
 pub trait ScreenCapturer: Send {
     fn dimensions(&self) -> (u32, u32);
+    fn logical_dimensions(&self) -> (u32, u32) {
+        self.dimensions()
+    }
     fn origin(&self) -> (i32, i32);
     fn capture_bgra(&mut self) -> Result<CapturedFrame, CoreError>;
 }
@@ -69,8 +72,6 @@ impl ScreenCapturer for XcapCapturer {
             .map_err(|err| CoreError::Media(format!("screen capture failed: {err}")))?;
         let width = rgba.width();
         let height = rgba.height();
-        self.width = width;
-        self.height = height;
 
         let mut bgra = rgba.into_raw();
         rgba_to_bgra_in_place(&mut bgra);

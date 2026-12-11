@@ -20,3 +20,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 vexel-net.workspace = true
 vexel-proto.workspace = true
+
+[dev-dependencies]
+async-channel.workspace = true
+tempfile.workspace = true
+vexel-core.workspace = true
+vexel-media.workspace = true

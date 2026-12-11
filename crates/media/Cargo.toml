@@ -16,3 +16,6 @@ lz4_flex.workspace = true
 vexel-core.workspace = true
 vexel-proto.workspace = true
 xcap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -8,11 +8,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use gpui::{AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    size,
+};
 use vexel_core::VexelConfig;
 use vexel_infra::{AsyncRuntime, ConfigStore, Database, init_logging};
 use vexel_media::{EnigoInjector, NoopInjector, SyntheticCapturer, XcapCapturer};
 use vexel_net::{HostConfig, HostServer};
+use vexel_proto::{generate_pin, hash_password, random_bytes};
 use vexel_ui::{EmbeddedAssets, WorkspaceView, apply_theme, init_i18n};
 
 use crate::tray::{SystemTray, TrayAction};
@@ -20,7 +24,7 @@ use crate::tray::{SystemTray, TrayAction};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const APP_ID: &str = "vexel";
+const APP_ID: &str = "airdesk";
 
 fn data_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -72,14 +76,28 @@ fn run_headless_host(
     let identity = config_store.ensure_identity(config)?;
     let listen_addr: SocketAddr = format!("0.0.0.0:{}", config.listen_port).parse()?;
     let file_root = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let (salt, hash) = if let Some(pair) = config_store.resolve_access_password(config) {
+        pair
+    } else {
+        let pin = generate_pin()?;
+        let s = random_bytes::<16>()?;
+        let h = hash_password(&pin, &s);
+        tracing::info!(
+            %pin,
+            "headless host generated temporary access PIN (set persistent password in config/settings)"
+        );
+        (s, h)
+    };
     let host = HostServer::start(
         HostConfig {
             identity,
             display_name: config.device_name.clone(),
             listen_addr,
             target_fps: config.target_fps,
-            password_salt: None,
-            password_hash: None,
+            password_salt: Some(salt),
+            password_hash: Some(hash),
+            allow_keyboard_mouse: config.allow_keyboard_mouse,
+            allow_clipboard: config.allow_clipboard,
             file_root,
             capturer_factory: Arc::new(|| match XcapCapturer::primary() {
                 Ok(c) => Ok(Box::new(c)),
@@ -112,6 +130,11 @@ fn run_gui(config: VexelConfig, config_store: ConfigStore, db: Database, runtime
             );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("AirDesk".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(16.0), px(18.0))),
+                }),
                 ..WindowOptions::default()
             };
 

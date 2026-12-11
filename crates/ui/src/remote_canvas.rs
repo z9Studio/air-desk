@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -7,6 +8,7 @@ use gpui::{
     point, px, rgb, size,
 };
 use image::{Frame, ImageBuffer};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use vexel_net::ClientHandle;
 use vexel_proto::{InputMsg, KeyCode, MouseButton};
@@ -59,11 +61,12 @@ pub fn normalize_pointer(pos: Point<Pixels>, fit: Bounds<Pixels>) -> Option<(f32
 }
 
 /// Renders the GPU-accelerated remote screen canvas and captures mouse/keyboard input.
-pub fn render_remote_canvas(
+pub fn render_remote_canvas<S: std::hash::BuildHasher + Send + Sync + 'static>(
     image: Option<Arc<RenderImage>>,
     stale_images: Vec<Arc<RenderImage>>,
     frame_size: (u32, u32),
-    last_bounds: &Arc<parking_lot::Mutex<Bounds<Pixels>>>,
+    last_bounds: &Arc<Mutex<Bounds<Pixels>>>,
+    pressed_keys: &Arc<Mutex<HashMap<String, KeyCode, S>>>,
     client: Option<&ClientHandle>,
 ) -> impl IntoElement {
     let bounds_for_paint = Arc::clone(last_bounds);
@@ -85,6 +88,8 @@ pub fn render_remote_canvas(
     .size_full();
 
     let bounds_move = Arc::clone(last_bounds);
+    let pressed_down = Arc::clone(pressed_keys);
+    let pressed_up = Arc::clone(pressed_keys);
     let c_move = client.cloned();
     let c_wheel = client.cloned();
     let key_down_client = client.cloned();
@@ -118,12 +123,18 @@ pub fn render_remote_canvas(
         if let Some(ref handle) = key_down_client
             && let Some(code) = map_gpui_key(evt)
         {
+            pressed_down
+                .lock()
+                .insert(evt.keystroke.key.clone(), code.clone());
             handle.send_input(InputMsg::Key { code, down: true });
         }
     })
     .on_key_up(move |evt: &KeyUpEvent, _, _| {
         if let Some(ref handle) = key_up_client
-            && let Some(code) = map_gpui_key_up(evt)
+            && let Some(code) = pressed_up
+                .lock()
+                .remove(&evt.keystroke.key)
+                .or_else(|| map_gpui_key_up(evt))
         {
             handle.send_input(InputMsg::Key { code, down: false });
         }
@@ -187,6 +198,10 @@ fn map_key_name(key: &str, key_char: Option<&str>) -> Option<KeyCode> {
         "pageup" => Some(KeyCode::PageUp),
         "pagedown" => Some(KeyCode::PageDown),
         "delete" => Some(KeyCode::Delete),
+        "control" => Some(KeyCode::Control),
+        "alt" => Some(KeyCode::Alt),
+        "shift" => Some(KeyCode::Shift),
+        "platform" | "meta" | "super" => Some(KeyCode::Meta),
         _ => key_char
             .filter(|s| !s.is_empty())
             .map(|s| KeyCode::Character(s.to_owned())),

@@ -1,32 +1,21 @@
 //! Standalone zero-knowledge QUIC signaling and relay server for Vexel.
 
-use std::collections::HashMap;
+mod bridge;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 use vexel_net::framed_io::{read_frame, read_stream_kind, write_frame};
 use vexel_net::relay_client::relay_register_payload;
 use vexel_net::tls::NodeTlsMaterial;
-use vexel_proto::{PeerId, RelayMsg, StreamKind};
+use vexel_proto::{RelayMsg, StreamKind};
 
-#[derive(Clone)]
-struct RegisteredPeer {
-    addrs: Vec<String>,
-    display_name: String,
-    last_seen: Instant,
-}
+use crate::bridge::{RegisteredPeer, RelayState, handle_bridge, now_epoch_secs};
 
-type PendingBridge = oneshot::Sender<(SendStream, RecvStream)>;
-
-#[derive(Default)]
-struct RelayState {
-    peers: RwLock<HashMap<PeerId, RegisteredPeer>>,
-    bridges: RwLock<HashMap<[u8; 16], PendingBridge>>,
-}
+const MAX_PEERS: usize = 4096;
 
 /// Runs the `vexel-relay` QUIC signaling + relay server until cancelled.
 pub async fn run_relay_server(bind_addr: SocketAddr) -> anyhow::Result<()> {
@@ -66,16 +55,12 @@ pub async fn run_relay_server(bind_addr: SocketAddr) -> anyhow::Result<()> {
 
 async fn handle_relay_conn(conn: Connection, state: Arc<RelayState>) -> anyhow::Result<()> {
     let remote_ip = conn.remote_address().ip();
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+    while let Ok((send, mut recv)) = conn.accept_bi().await {
         let kind = read_stream_kind(&mut recv).await?;
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             match kind {
-                StreamKind::Control => {
-                    if let Ok(Some(msg)) = read_frame::<RelayMsg>(&mut recv).await {
-                        handle_signaling(msg, remote_ip, &mut send, &state).await;
-                    }
-                }
+                StreamKind::Control => handle_control_stream(remote_ip, send, recv, &state).await,
                 StreamKind::RelayTunnel => {
                     if let Ok(Some(msg)) = read_frame::<RelayMsg>(&mut recv).await {
                         handle_bridge(msg, send, recv, &state).await;
@@ -88,10 +73,33 @@ async fn handle_relay_conn(conn: Connection, state: Arc<RelayState>) -> anyhow::
     Ok(())
 }
 
+async fn handle_control_stream(
+    remote_ip: std::net::IpAddr,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    state: &RelayState,
+) {
+    let (push_tx, mut push_rx) = mpsc::unbounded_channel();
+    loop {
+        tokio::select! {
+            res = read_frame::<RelayMsg>(&mut recv) => {
+                let Ok(Some(msg)) = res else { break; };
+                handle_signaling(msg, remote_ip, &mut send, &push_tx, state).await;
+            }
+            Some(outbound) = push_rx.recv() => {
+                if write_frame(&mut send, &outbound).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_signaling(
     msg: RelayMsg,
     remote_ip: std::net::IpAddr,
     send: &mut SendStream,
+    push_tx: &mpsc::UnboundedSender<RelayMsg>,
     state: &RelayState,
 ) {
     match msg {
@@ -102,26 +110,25 @@ async fn handle_signaling(
             timestamp_secs,
             signature,
         } => {
-            let now_secs = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            )
-            .unwrap_or(0);
-            let fresh = (now_secs - timestamp_secs).abs() <= 300;
+            let fresh = (now_epoch_secs() - timestamp_secs).abs() <= 300;
             let payload = relay_register_payload(&identity.peer_id, listen_port, timestamp_secs);
-            let accepted = fresh && identity.verify(&payload, &signature).is_ok();
+            let mut accepted = fresh && identity.verify(&payload, &signature).is_ok();
             if accepted {
-                let observed = format!("{remote_ip}:{listen_port}");
-                state.peers.write().insert(
-                    identity.peer_id,
-                    RegisteredPeer {
-                        addrs: vec![observed],
-                        display_name,
-                        last_seen: Instant::now(),
-                    },
-                );
+                let mut peers = state.peers.write();
+                if peers.len() >= MAX_PEERS && !peers.contains_key(&identity.peer_id) {
+                    accepted = false;
+                } else {
+                    let observed = format!("{remote_ip}:{listen_port}");
+                    peers.insert(
+                        identity.peer_id,
+                        RegisteredPeer {
+                            addrs: vec![observed],
+                            display_name,
+                            last_seen: Instant::now(),
+                            notify: push_tx.clone(),
+                        },
+                    );
+                }
             }
             let _ = write_frame(
                 send,
@@ -150,72 +157,4 @@ async fn handle_signaling(
         }
         _ => {}
     }
-}
-
-async fn handle_bridge(msg: RelayMsg, mut send: SendStream, recv: RecvStream, state: &RelayState) {
-    match msg {
-        RelayMsg::BridgeRequest { session_token, .. } => {
-            let (tx, rx) = oneshot::channel();
-            state.bridges.write().insert(session_token, tx);
-            if let Ok(Ok((peer_send, peer_recv))) =
-                tokio::time::timeout(Duration::from_secs(15), rx).await
-            {
-                let _ = write_frame(
-                    &mut send,
-                    &RelayMsg::BridgeReady {
-                        ok: true,
-                        reason: None,
-                    },
-                )
-                .await;
-                let _ = pump_bidirectional(send, recv, peer_send, peer_recv).await;
-            } else {
-                state.bridges.write().remove(&session_token);
-                let _ = write_frame(
-                    &mut send,
-                    &RelayMsg::BridgeReady {
-                        ok: false,
-                        reason: Some("bridge timed out".to_owned()),
-                    },
-                )
-                .await;
-            }
-        }
-        RelayMsg::BridgeAccept { session_token } => {
-            let waiter = state.bridges.write().remove(&session_token);
-            if let Some(tx) = waiter {
-                let _ = write_frame(
-                    &mut send,
-                    &RelayMsg::BridgeReady {
-                        ok: true,
-                        reason: None,
-                    },
-                )
-                .await;
-                let _ = tx.send((send, recv));
-            } else {
-                let _ = write_frame(
-                    &mut send,
-                    &RelayMsg::BridgeReady {
-                        ok: false,
-                        reason: Some("unknown bridge token".to_owned()),
-                    },
-                )
-                .await;
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn pump_bidirectional(
-    mut a_send: SendStream,
-    mut a_recv: RecvStream,
-    mut b_send: SendStream,
-    mut b_recv: RecvStream,
-) -> std::io::Result<()> {
-    let a_to_b = tokio::io::copy(&mut a_recv, &mut b_send);
-    let b_to_a = tokio::io::copy(&mut b_recv, &mut a_send);
-    let _ = tokio::try_join!(a_to_b, b_to_a);
-    Ok(())
 }

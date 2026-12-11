@@ -12,7 +12,7 @@ use vexel_media::{ClipboardSync, TileDeltaEncoder};
 use vexel_proto::{ClipboardMsg, InputMsg, StreamKind, encode_message};
 
 use crate::file_handler::handle_file_stream;
-use crate::framed_io::{read_frame, read_stream_kind, write_stream_kind};
+use crate::framed_io::{read_frame, read_stream_kind, write_frame, write_stream_kind};
 use crate::session_host::InjectorFactory;
 
 pub(crate) fn spawn_video_loop(
@@ -43,10 +43,11 @@ pub(crate) fn spawn_video_loop(
                 && let Ok(bytes) = encode_message(&pkt)
             {
                 let max_dg = conn.max_datagram_size().unwrap_or(0);
-                if bytes.len() <= max_dg && conn.send_datagram(Bytes::from(bytes.clone())).is_ok() {
+                let frame_bytes = Bytes::from(bytes);
+                if frame_bytes.len() <= max_dg && conn.send_datagram(frame_bytes.clone()).is_ok() {
                 } else if let Ok(mut uni) = conn.open_uni().await {
                     let _ = write_stream_kind(&mut uni, StreamKind::Video).await;
-                    let _ = uni.write_all(&bytes).await;
+                    let _ = uni.write_all(&frame_bytes).await;
                     let _ = uni.finish();
                 }
             }
@@ -68,6 +69,8 @@ pub(crate) fn spawn_aux_streams(
     origin_y: i32,
     screen_w: u32,
     screen_h: u32,
+    allow_keyboard_mouse: Arc<AtomicBool>,
+    allow_clipboard: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     let injector = Arc::new(Mutex::new(injector_factory().ok()));
@@ -83,21 +86,40 @@ pub(crate) fn spawn_aux_streams(
             };
             let inj = Arc::clone(&injector);
             let clip = Arc::clone(&clipboard);
+            let km = Arc::clone(&allow_keyboard_mouse);
+            let cl = Arc::clone(&allow_clipboard);
             let root = file_root.clone();
 
             tokio::spawn(async move {
                 match kind {
                     StreamKind::Input => {
                         while let Ok(Some(msg)) = read_frame::<InputMsg>(&mut recv).await {
-                            if let Some(guard) = inj.lock().as_mut() {
+                            if km.load(Ordering::Acquire)
+                                && let Some(guard) = inj.lock().as_mut()
+                            {
                                 let _ = guard.inject(&msg, origin_x, origin_y, screen_w, screen_h);
                             }
                         }
                     }
                     StreamKind::Clipboard => {
-                        while let Ok(Some(msg)) = read_frame::<ClipboardMsg>(&mut recv).await {
-                            if let Some(guard) = clip.lock().as_mut() {
-                                let _ = guard.apply_remote(&msg);
+                        let mut poll_tick = tokio::time::interval(Duration::from_millis(400));
+                        loop {
+                            tokio::select! {
+                                res = read_frame::<ClipboardMsg>(&mut recv) => {
+                                    let Ok(Some(msg)) = res else { break; };
+                                    if cl.load(Ordering::Acquire) && let Some(guard) = clip.lock().as_mut() {
+                                        let _ = guard.apply_remote(&msg);
+                                    }
+                                }
+                                _ = poll_tick.tick() => {
+                                    if !cl.load(Ordering::Acquire) { continue; }
+                                    let changed = clip.lock().as_mut().and_then(ClipboardSync::poll_change);
+                                    if let Some(msg) = changed
+                                        && write_frame(&mut send, &msg).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }

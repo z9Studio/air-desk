@@ -115,24 +115,6 @@ impl Default for SessionMetrics {
     }
 }
 
-/// Direction of an active file transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferDirection {
-    Upload,
-    Download,
-}
-
-/// Progress snapshot for file transfer UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileTransferProgress {
-    pub file_name: String,
-    pub direction: TransferDirection,
-    pub bytes_done: u64,
-    pub total_bytes: u64,
-    pub finished: bool,
-    pub error: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,17 +1,16 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
-use rust_i18n::t;
 
 use crate::command_palette::render_command_palette;
 use crate::panels::{
-    render_active_session, render_address_book, render_connect_panel, render_lan_panel,
-    render_settings, render_sidebar,
+    active_status_pill, render_active_session, render_address_book, render_devices_panel,
+    render_header, render_lan_panel, render_security_panel, render_settings,
+    render_shared_files_panel, render_sidebar,
 };
-use crate::primitives::{ButtonVariant, button};
-use crate::theme::{ThemeColors, theme};
+use crate::theme::theme;
 use crate::workspace_view::{ActiveSection, WorkspaceView};
 
 impl Render for WorkspaceView {
@@ -34,8 +33,16 @@ impl Render for WorkspaceView {
             })
             .collect();
 
+        let status_text = active_status_pill(self, listen_port, cx);
         let content = render_main_content(self, cx);
-        let header = render_header(colors, cx);
+        let header = render_header(
+            &self.config.device_name,
+            self.section,
+            &status_text,
+            colors,
+            cx,
+        );
+        let drop_imgs = std::mem::take(&mut self.pending_drop_images);
 
         div()
             .id("workspace-root")
@@ -45,6 +52,20 @@ impl Render for WorkspaceView {
             .flex()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .when(!drop_imgs.is_empty(), |el| {
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_bounds, (), window, _| {
+                            for img in drop_imgs {
+                                let _ = window.drop_image(img);
+                            }
+                        },
+                    )
+                    .w_0()
+                    .h_0(),
+                )
+            })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let cmd_or_ctrl =
                     event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
@@ -56,8 +77,9 @@ impl Render for WorkspaceView {
                 }
             }))
             .child(render_sidebar(
+                &self.config.device_name,
                 self.identity.peer_id().as_str(),
-                listen_port,
+                self.host_pin.as_deref(),
                 self.section,
                 &sess_meta,
                 cx,
@@ -69,28 +91,38 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .p_4()
-                    .gap_4()
                     .child(header)
-                    .child(content),
+                    .child(
+                        div()
+                            .id("main-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_5()
+                            .when(!matches!(self.section, ActiveSection::Session(_)), |el| {
+                                el.overflow_y_scroll()
+                            })
+                            .child(content),
+                    ),
             )
             .when(self.palette_open, |el| el.child(render_command_palette(cx)))
             .when_some(self.toast.as_ref(), |el, msg| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(16.0))
-                        .right(px(16.0))
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .bg(colors.danger)
-                        .text_sm()
-                        .text_color(colors.accent_foreground)
-                        .child(msg.clone()),
-                )
+                el.child(render_toast(msg, colors))
             })
     }
+}
+
+fn render_toast(msg: &str, colors: crate::theme::ThemeColors) -> gpui::Div {
+    div()
+        .absolute()
+        .bottom(px(16.0))
+        .right(px(16.0))
+        .px_4()
+        .py_2()
+        .rounded_lg()
+        .bg(colors.foreground)
+        .text_xs()
+        .text_color(colors.surface)
+        .child(msg.to_owned())
 }
 
 fn render_main_content(
@@ -98,72 +130,51 @@ fn render_main_content(
     cx: &mut Context<'_, WorkspaceView>,
 ) -> gpui::AnyElement {
     match view.section {
-        ActiveSection::Connect => render_connect_panel(
+        ActiveSection::Connect => render_devices_panel(
+            &view.config,
             &view.target_input,
             &view.password_input,
             &view.alias_input,
-            view.identity.peer_id().as_str(),
+            view.show_connect_options,
+            &view.lan_peers,
+            &view.peers,
             cx,
         )
         .into_any_element(),
-        ActiveSection::Lan => render_lan_panel(&view.lan_peers, cx).into_any_element(),
-        ActiveSection::AddressBook => render_address_book(
+        ActiveSection::Favorites => render_address_book(
             view.peers.is_empty(),
-            view.filtered_peers.len(),
+            view.favorite_peers().len(),
+            true,
             &view.search_input,
             cx,
         )
         .into_any_element(),
-        ActiveSection::Settings => {
-            render_settings(&view.config, &view.relay_input, cx).into_any_element()
+        ActiveSection::AddressBook => render_address_book(
+            view.peers.is_empty(),
+            view.filtered_peers.len(),
+            false,
+            &view.search_input,
+            cx,
+        )
+        .into_any_element(),
+        ActiveSection::SharedFiles => {
+            render_shared_files_panel(&view.local_files, cx).into_any_element()
         }
+        ActiveSection::Lan => render_lan_panel(&view.lan_peers, cx).into_any_element(),
+        ActiveSection::Security => {
+            render_security_panel(&view.config, &view.settings_password_input, cx)
+                .into_any_element()
+        }
+        ActiveSection::Settings => render_settings(
+            &view.config,
+            &view.relay_input,
+            &view.settings_password_input,
+            cx,
+        )
+        .into_any_element(),
         ActiveSection::Session(idx) => view.sessions.get(idx).map_or_else(
             || div().into_any_element(),
             |s| render_active_session(s).into_any_element(),
         ),
     }
-}
-
-fn render_header(
-    colors: ThemeColors,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> impl IntoElement + use<> {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child(t!("app.subtitle").into_owned()),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    button(
-                        "cmd-palette-btn",
-                        t!("command.open_palette").into_owned(),
-                        ButtonVariant::Ghost,
-                        false,
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.palette_open = true;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    button(
-                        "theme-toggle-btn",
-                        t!("theme.toggle").into_owned(),
-                        ButtonVariant::Ghost,
-                        false,
-                        colors,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-                ),
-        )
 }

@@ -1,9 +1,8 @@
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use gpui::{AppContext as _, Context};
-use vexel_core::{ConnectionTransport, CoreError, NewPeer, fuzzy_filter};
-use vexel_net::RelayClient;
+use vexel_core::{ConnectionTransport, CoreError};
+use vexel_net::{RelayClient, probe_quic_reachable};
 use vexel_proto::PeerId;
 
 use crate::remote_session::RemoteSessionView;
@@ -17,14 +16,69 @@ impl WorkspaceView {
             return;
         };
         let addr = SocketAddr::from(([127, 0, 0, 1], host.local_addr().port()));
+        let pw = self.host_pin.clone().or_else(|| self.entered_password(cx));
         self.open_session(
             "Loopback Demo".to_owned(),
             addr,
             Some(self.identity.peer_id().clone()),
-            None,
+            pw,
             ConnectionTransport::Loopback,
             cx,
         );
+    }
+
+    pub fn connect_lan_peer(
+        &mut self,
+        peer_id: &str,
+        alias: &str,
+        addr_str: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+            self.show_toast("Invalid LAN peer address".to_owned(), cx);
+            return;
+        };
+        let password = self.entered_password(cx);
+        let pid = PeerId::parse(peer_id).ok();
+        self.save_peer_async(peer_id, alias, addr_str, cx);
+        self.open_session(
+            alias.to_owned(),
+            addr,
+            pid,
+            password,
+            ConnectionTransport::QuicLan,
+            cx,
+        );
+    }
+
+    pub fn connect_saved_peer(
+        &mut self,
+        peer_id: &str,
+        alias: &str,
+        endpoint: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            let password = self.entered_password(cx);
+            let pid = PeerId::parse(peer_id).ok();
+            self.open_session(
+                alias.to_owned(),
+                addr,
+                pid,
+                password,
+                ConnectionTransport::QuicDirect,
+                cx,
+            );
+        } else {
+            self.target_input
+                .update(cx, |s, cx| s.set_value(peer_id, cx));
+            self.set_section(ActiveSection::Connect, cx);
+        }
+    }
+
+    pub(crate) fn entered_password(&self, cx: &gpui::App) -> Option<String> {
+        let p = self.password_input.read(cx).value().trim().to_owned();
+        (!p.is_empty()).then_some(p)
     }
 
     /// Parses connect form input and initiates a QUIC connection via LAN, direct IP, or relay.
@@ -34,10 +88,7 @@ impl WorkspaceView {
             self.launch_loopback(cx);
             return;
         }
-        let password = {
-            let p = self.password_input.read(cx).value().trim().to_owned();
-            (!p.is_empty()).then_some(p)
-        };
+        let password = self.entered_password(cx);
         let alias = self.alias_input.read(cx).value().trim().to_owned();
 
         if let Ok(addr) = raw.parse::<SocketAddr>() {
@@ -153,126 +204,38 @@ impl WorkspaceView {
     ) {
         let (tx, rx) = async_channel::bounded(1);
         let pid = peer_id.clone();
+        let own_id = self.identity.clone();
+        let rt_handle = self.runtime.handle();
         self.runtime.spawn(async move {
-            let res = async {
+            let res: Result<Option<(SocketAddr, String, ConnectionTransport)>, CoreError> = async {
                 let client = RelayClient::new(relay_addr)?;
-                client.lookup(&pid).await
+                let Some((addrs, name)) = client.lookup(&pid).await? else {
+                    return Ok(None);
+                };
+                if let Some(first) = addrs.first()
+                    && let Ok(direct) = first.parse::<SocketAddr>()
+                    && probe_quic_reachable(direct).await
+                {
+                    return Ok(Some((direct, name, ConnectionTransport::QuicDirect)));
+                }
+                let proxy = client.open_bridge_proxy(&own_id, &pid, &rt_handle).await?;
+                Ok(Some((proxy, name, ConnectionTransport::QuicRelay)))
             }
             .await;
             let _ = tx.send(res).await;
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some((addrs, name)))) = rx.recv().await
-                && let Some(first) = addrs.first()
-                && let Ok(addr) = first.parse::<SocketAddr>()
-            {
+            if let Ok(Ok(Some((addr, name, transport)))) = rx.recv().await {
                 let label = if alias.is_empty() { name } else { alias };
                 let _ = this.update(cx, |view, cx| {
-                    view.open_session(
-                        label,
-                        addr,
-                        Some(peer_id),
-                        password,
-                        ConnectionTransport::QuicDirect,
-                        cx,
-                    );
+                    view.open_session(label, addr, Some(peer_id), password, transport, cx);
                 });
             } else {
                 let _ = this.update(cx, |view, cx| {
-                    view.show_toast("Relay lookup did not find peer".to_owned(), cx);
+                    view.show_toast("Relay lookup did not find reachable peer".to_owned(), cx);
                 });
             }
-        })
-        .detach();
-    }
-
-    pub(crate) fn save_peer_async(
-        &mut self,
-        peer_id: &str,
-        alias: &str,
-        endpoint: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Ok(new_peer) = NewPeer::try_new(peer_id, alias, endpoint) else {
-            return;
-        };
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.upsert_peer(&new_peer),
-            |view, saved, cx| {
-                if let Some(existing) = view.peers.iter_mut().find(|p| p.peer_id == saved.peer_id) {
-                    *existing = saved;
-                } else {
-                    view.peers.insert(0, saved);
-                }
-                view.recompute_filter();
-                cx.notify();
-            },
-        );
-    }
-
-    pub(crate) fn refresh_peers(&mut self, cx: &mut Context<'_, Self>) {
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.list_peers(),
-            |view, peers, cx| {
-                view.peers = peers;
-                view.recompute_filter();
-                cx.notify();
-            },
-        );
-    }
-
-    pub(crate) fn recompute_filter(&mut self) {
-        self.filtered_peers = fuzzy_filter(&self.peers, &self.search_query, |p| &p.alias)
-            .into_iter()
-            .cloned()
-            .collect();
-    }
-
-    pub(crate) fn show_toast(&mut self, message: String, cx: &mut Context<'_, Self>) {
-        self.toast = Some(message);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = this.update(cx, |view, cx| {
-                view.toast = None;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn save_config_async(&self) {
-        let store = self.config_store.clone();
-        let cfg = self.config.clone();
-        self.runtime.spawn_blocking(move || {
-            let _ = store.save(&cfg);
-        });
-    }
-
-    pub(crate) fn spawn_db_task<T, F, H>(&self, cx: &mut Context<'_, Self>, work: F, on_ok: H)
-    where
-        T: Send + 'static,
-        F: FnOnce() -> Result<T, CoreError> + Send + 'static,
-        H: FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
-    {
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn_blocking(move || {
-            let _ = tx.send_blocking(work());
-        });
-
-        cx.spawn(async move |this, cx| match rx.recv().await {
-            Ok(Ok(val)) => {
-                let _ = this.update(cx, |view, cx| on_ok(view, val, cx));
-            }
-            Ok(Err(err)) => {
-                let _ = this.update(cx, |view, cx| view.show_toast(err.to_string(), cx));
-            }
-            Err(_) => {}
         })
         .detach();
     }

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    Bounds, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, RenderImage, Styled as _, Window, div,
 };
 use parking_lot::Mutex;
@@ -10,10 +12,12 @@ use rust_i18n::t;
 use vexel_core::{ConnectionTransport, SessionMetrics};
 use vexel_infra::AsyncRuntime;
 use vexel_net::{ClientEvent, ClientHandle, RemoteClient};
-use vexel_proto::{FileEntry, PeerId};
+use vexel_proto::{FileEntry, KeyCode, PeerId};
 
 use crate::remote_canvas::{build_render_image, render_remote_canvas};
-use crate::session_chrome::{render_files_drawer, render_session_toolbar};
+use crate::session_chrome::{
+    render_files_drawer, render_session_placeholder, render_session_toolbar,
+};
 use crate::theme::theme;
 
 /// GPUI view owning one live QUIC remote desktop session, GPU frame buffer, and file drawer.
@@ -28,10 +32,12 @@ pub struct RemoteSessionView {
     pub remote_files: Vec<FileEntry>,
     focus_handle: FocusHandle,
     client: Option<ClientHandle>,
-    current_image: Option<Arc<RenderImage>>,
+    current_image: Option<(Arc<RenderImage>, bool)>,
     stale_images: Vec<Arc<RenderImage>>,
     frame_size: (u32, u32),
     last_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    pressed_keys: Arc<Mutex<HashMap<String, KeyCode>>>,
+    last_clipboard: String,
 }
 
 impl RemoteSessionView {
@@ -55,13 +61,11 @@ impl RemoteSessionView {
             &runtime.handle(),
         )
         .ok();
-
         let status_text = if client.is_some() {
             t!("session.connecting").into_owned()
         } else {
             "Failed to start QUIC client".to_owned()
         };
-
         cx.spawn(async move |this, cx| {
             while let Ok(evt) = rx.recv().await {
                 if this
@@ -73,7 +77,6 @@ impl RemoteSessionView {
             }
         })
         .detach();
-
         Self {
             title,
             peer_id: addr.to_string(),
@@ -92,6 +95,8 @@ impl RemoteSessionView {
             stale_images: Vec::new(),
             frame_size: (0, 0),
             last_bounds: Arc::new(Mutex::new(Bounds::default())),
+            pressed_keys: Arc::new(Mutex::new(HashMap::new())),
+            last_clipboard: String::new(),
         }
     }
 
@@ -118,7 +123,9 @@ impl RemoteSessionView {
                 self.metrics = frame.metrics;
                 self.frame_size = (frame.width, frame.height);
                 if let Some(next_img) = build_render_image(frame.width, frame.height, frame.bgra) {
-                    if let Some(prev) = self.current_image.replace(next_img) {
+                    if let Some((prev, painted)) = self.current_image.replace((next_img, false))
+                        && painted
+                    {
                         self.stale_images.push(prev);
                     }
                     cx.notify();
@@ -138,8 +145,36 @@ impl RemoteSessionView {
                 self.status_text = format!("Disconnected: {reason}");
                 cx.notify();
             }
-            ClientEvent::ClipboardText(_) => {}
+            ClientEvent::ClipboardText(text) => {
+                if text != self.last_clipboard {
+                    self.last_clipboard.clone_from(&text);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
         }
+    }
+
+    /// Pushes local clipboard text to the remote host.
+    pub fn push_clipboard(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && !text.is_empty()
+            && let Some(ref c) = self.client
+        {
+            self.last_clipboard.clone_from(&text);
+            c.send_clipboard_text(text);
+        }
+    }
+
+    /// Drains any GPU-uploaded images before closing this tab so textures do not leak.
+    pub fn take_gpu_images(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut out = std::mem::take(&mut self.stale_images);
+        if let Some((img, painted)) = self.current_image.take()
+            && painted
+        {
+            out.push(img);
+        }
+        out
     }
 
     /// Sends disconnect over QUIC.
@@ -179,40 +214,28 @@ impl Render for RemoteSessionView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let colors = theme(cx);
         let stale = std::mem::take(&mut self.stale_images);
+        let current = self.current_image.as_mut().map(|(img, painted)| {
+            *painted = true;
+            Arc::clone(img)
+        });
         let toolbar = render_session_toolbar(self.metrics, self.files_open, cx);
-
-        let mut body =
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(div().flex_1().min_h_0().relative().child(
-                    if self.current_image.is_some() {
-                        render_remote_canvas(
-                            self.current_image.clone(),
-                            stale,
-                            self.frame_size,
-                            &self.last_bounds,
-                            self.client.as_ref(),
-                        )
-                        .into_any_element()
-                    } else {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(self.status_text.clone())
-                            .into_any_element()
-                    },
-                ));
-
-        if self.files_open {
-            body = body.child(render_files_drawer(&self.remote_files, cx));
-        }
-
+        let pane = if current.is_some() {
+            let bounds = &self.last_bounds;
+            let keys = &self.pressed_keys;
+            let cli = self.client.as_ref();
+            render_remote_canvas(current, stale, self.frame_size, bounds, keys, cli)
+                .into_any_element()
+        } else {
+            render_session_placeholder(self.status_text.clone(), colors)
+        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(div().flex_1().min_h_0().relative().child(pane))
+            .when(self.files_open, |el| {
+                el.child(render_files_drawer(&self.remote_files, cx))
+            });
         div()
             .track_focus(&self.focus_handle)
             .size_full()

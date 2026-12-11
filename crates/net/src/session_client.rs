@@ -5,87 +5,15 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use quinn::Endpoint;
 use tokio::sync::mpsc;
-use vexel_core::{ConnectionTransport, CoreError, SessionMetrics};
+use vexel_core::{ConnectionTransport, CoreError};
 use vexel_media::TileDeltaDecoder;
-use vexel_proto::{ClipboardMsg, ControlMsg, FileEntry, FileMsg, InputMsg, PeerId, StreamKind};
+use vexel_proto::{ClipboardMsg, ControlMsg, FileMsg, InputMsg, PeerId, StreamKind};
 
 use crate::client_handshake::perform_handshake;
+pub use crate::client_types::{ClientEvent, ClientHandle, RemoteFrame};
 use crate::framed_io::{read_frame, write_frame, write_stream_kind};
 use crate::tls::build_client_config;
 use crate::video_rx::spawn_video_receivers;
-
-/// Decoded remote frame ready for GPUI `RenderImage` upload.
-#[derive(Debug, Clone)]
-pub struct RemoteFrame {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-    pub metrics: SessionMetrics,
-}
-
-/// Events emitted asynchronously from a connected [`RemoteClient`] to GPUI.
-#[derive(Debug, Clone)]
-pub enum ClientEvent {
-    Connected {
-        peer_id: String,
-        display_name: String,
-        width: u32,
-        height: u32,
-        transport: ConnectionTransport,
-    },
-    Frame(RemoteFrame),
-    ClipboardText(String),
-    DirListing {
-        path: String,
-        entries: Vec<FileEntry>,
-    },
-    Error(String),
-    Disconnected(String),
-}
-
-/// Thread-safe handle allowing UI code to drive an active remote session.
-#[derive(Clone)]
-pub struct ClientHandle {
-    input: mpsc::UnboundedSender<InputMsg>,
-    ctrl: mpsc::UnboundedSender<ControlMsg>,
-    file: mpsc::UnboundedSender<FileMsg>,
-    clip: mpsc::UnboundedSender<ClipboardMsg>,
-}
-
-impl ClientHandle {
-    /// Queues a remote mouse/keyboard event onto the dedicated QUIC input stream.
-    pub fn send_input(&self, msg: InputMsg) {
-        let _ = self.input.send(msg);
-    }
-
-    /// Requests an immediate full keyframe from the host.
-    pub fn request_keyframe(&self) {
-        let _ = self.ctrl.send(ControlMsg::RequestKeyframe);
-    }
-
-    /// Requests a target frame rate update on the host.
-    pub fn set_target_fps(&self, fps: u8) {
-        let _ = self.ctrl.send(ControlMsg::SetTargetFps { fps });
-    }
-
-    /// Requests remote directory listing over the independent `FileTransfer` stream.
-    pub fn list_remote_dir(&self, path: impl Into<String>) {
-        let _ = self.file.send(FileMsg::ListDir { path: path.into() });
-    }
-
-    /// Pushes local clipboard text to the host.
-    pub fn send_clipboard_text(&self, text: String) {
-        let hash = *blake3::hash(text.as_bytes()).as_bytes();
-        let _ = self.clip.send(ClipboardMsg::Text { hash, text });
-    }
-
-    /// Gracefully terminates the remote session.
-    pub fn disconnect(&self) {
-        let _ = self.ctrl.send(ControlMsg::Disconnect {
-            reason: "client closed".to_owned(),
-        });
-    }
-}
 
 /// Connects to a remote Vexel host over QUIC TLS 1.3 and verifies Ed25519 identity fail-closed.
 pub struct RemoteClient;
@@ -118,6 +46,7 @@ impl RemoteClient {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (file_tx, file_rx) = mpsc::unbounded_channel();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let ctrl_tx_bg = ctrl_tx.clone();
 
         handle.spawn(async move {
             let res = run_client(
@@ -129,6 +58,7 @@ impl RemoteClient {
                 observed_digest,
                 events_tx.clone(),
                 input_rx,
+                ctrl_tx_bg,
                 ctrl_rx,
                 file_rx,
                 clip_rx,
@@ -161,14 +91,17 @@ async fn run_client(
     observed_digest: Arc<Mutex<Option<[u8; 32]>>>,
     events_tx: async_channel::Sender<ClientEvent>,
     mut input_rx: mpsc::UnboundedReceiver<InputMsg>,
+    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<ControlMsg>,
     mut file_rx: mpsc::UnboundedReceiver<FileMsg>,
     mut clip_rx: mpsc::UnboundedReceiver<ClipboardMsg>,
 ) -> Result<(), CoreError> {
-    let conn = endpoint
+    let conn_fut = endpoint
         .connect(addr, "vexel.peer")
-        .map_err(|err| CoreError::Network(format!("connect error: {err}")))?
+        .map_err(|err| CoreError::Network(format!("connect error: {err}")))?;
+    let conn = tokio::time::timeout(Duration::from_secs(8), conn_fut)
         .await
+        .map_err(|_| CoreError::Network("QUIC connection timed out (8s)".to_owned()))?
         .map_err(|err| CoreError::Network(format!("quic handshake failed: {err}")))?;
 
     let mut hs = perform_handshake(
@@ -199,7 +132,7 @@ async fn run_client(
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
     write_stream_kind(&mut file_send, StreamKind::FileTransfer).await?;
-    let (mut clip_send, _) = conn
+    let (mut clip_send, mut clip_recv) = conn
         .open_bi()
         .await
         .map_err(|e| CoreError::Network(e.to_string()))?;
@@ -207,7 +140,16 @@ async fn run_client(
 
     let decoder = Arc::new(Mutex::new(TileDeltaDecoder::new()));
     let rtt_ms = Arc::new(Mutex::new(0.0f32));
-    spawn_video_receivers(&conn, &decoder, &events_tx, &rtt_ms, transport);
+    spawn_video_receivers(&conn, &decoder, &events_tx, &ctrl_tx, &rtt_ms, transport);
+
+    let tx_clip = events_tx.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = read_frame::<ClipboardMsg>(&mut clip_recv).await {
+            if let ClipboardMsg::Text { text, .. } = msg {
+                let _ = tx_clip.send(ClientEvent::ClipboardText(text)).await;
+            }
+        }
+    });
 
     let tx_file = events_tx.clone();
     tokio::spawn(async move {

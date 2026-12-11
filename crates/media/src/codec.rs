@@ -1,4 +1,4 @@
-use lz4_flex::compress_prepend_size;
+use lz4_flex::compress;
 use vexel_core::CoreError;
 use vexel_proto::{DirtyTile, VideoPacket};
 
@@ -67,7 +67,7 @@ impl TileDeltaEncoder {
             self.force_keyframe = false;
             self.tile_hashes = compute_all_tile_hashes(width, height, bgra, cols, rows);
             self.seq = self.seq.wrapping_add(1);
-            let lz4_bgra = compress_prepend_size(bgra);
+            let lz4_bgra = compress(bgra);
             return Ok(Some(VideoPacket::Keyframe {
                 seq: self.seq,
                 timestamp_us,
@@ -83,10 +83,10 @@ impl TileDeltaEncoder {
         for ty in 0..rows {
             for tx in 0..cols {
                 let tile_idx = (ty * cols + tx) as usize;
-                extract_tile_bgra(width, height, bgra, tx, ty, &mut scratch);
-                let hash = *blake3::hash(&scratch).as_bytes();
+                let hash = hash_tile_bgra(width, height, bgra, tx, ty);
                 if self.tile_hashes[tile_idx] != hash {
                     self.tile_hashes[tile_idx] = hash;
+                    extract_tile_bgra(width, height, bgra, tx, ty, &mut scratch);
                     let tw = TILE_SIZE.min(width - tx * TILE_SIZE);
                     let th = TILE_SIZE.min(height - ty * TILE_SIZE);
                     dirty_tiles.push(DirtyTile {
@@ -94,7 +94,7 @@ impl TileDeltaEncoder {
                         ty: u16::try_from(ty).unwrap_or(u16::MAX),
                         width: u16::try_from(tw).unwrap_or(u16::MAX),
                         height: u16::try_from(th).unwrap_or(u16::MAX),
-                        lz4_bgra: compress_prepend_size(&scratch),
+                        lz4_bgra: compress(&scratch),
                     });
                 }
             }
@@ -123,14 +123,28 @@ fn compute_all_tile_hashes(
     rows: u32,
 ) -> Vec<[u8; 32]> {
     let mut hashes = Vec::with_capacity((cols * rows) as usize);
-    let mut scratch = Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
     for ty in 0..rows {
         for tx in 0..cols {
-            extract_tile_bgra(width, height, bgra, tx, ty, &mut scratch);
-            hashes.push(*blake3::hash(&scratch).as_bytes());
+            hashes.push(hash_tile_bgra(width, height, bgra, tx, ty));
         }
     }
     hashes
+}
+
+fn hash_tile_bgra(width: u32, height: u32, bgra: &[u8], tx: u32, ty: u32) -> [u8; 32] {
+    let x0 = tx * TILE_SIZE;
+    let y0 = ty * TILE_SIZE;
+    let tw = TILE_SIZE.min(width - x0);
+    let th = TILE_SIZE.min(height - y0);
+    let stride = (width as usize) * 4;
+    let row_bytes = (tw as usize) * 4;
+
+    let mut hasher = blake3::Hasher::new();
+    for row in 0..th {
+        let start = ((y0 + row) as usize) * stride + (x0 as usize) * 4;
+        hasher.update(&bgra[start..start + row_bytes]);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn extract_tile_bgra(width: u32, height: u32, bgra: &[u8], tx: u32, ty: u32, out: &mut Vec<u8>) {

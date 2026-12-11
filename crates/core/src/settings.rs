@@ -9,8 +9,8 @@ const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
-    #[default]
     System,
+    #[default]
     Light,
     Dark,
 }
@@ -60,6 +60,8 @@ pub struct VexelConfig {
     pub listen_port: u16,
     pub relay_addr: String,
     pub allow_incoming: bool,
+    pub allow_keyboard_mouse: bool,
+    pub allow_clipboard: bool,
     pub target_fps: u8,
     pub identity_seed_hex: String,
     pub access_password_salt_hex: String,
@@ -76,6 +78,8 @@ impl Default for VexelConfig {
             listen_port: 4242,
             relay_addr: String::new(),
             allow_incoming: true,
+            allow_keyboard_mouse: true,
+            allow_clipboard: true,
             target_fps: 60,
             identity_seed_hex: String::new(),
             access_password_salt_hex: String::new(),
@@ -87,7 +91,7 @@ impl Default for VexelConfig {
 fn default_hostname() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "Vexel-Node".to_owned())
+        .unwrap_or_else(|_| "AirDesk-Node".to_owned())
 }
 
 #[cfg(test)]
