@@ -1,4 +1,3 @@
-_version: 2
 app:
   title: "Vexel"
   subtitle: "Zero-trust QUIC + GPUI Remote Desktop"
