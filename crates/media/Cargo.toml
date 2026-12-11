@@ -1,0 +1,18 @@
+[package]
+name = "vexel-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arboard.workspace = true
+blake3.workspace = true
+enigo.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+vexel-core.workspace = true
+vexel-proto.workspace = true
+xcap.workspace = true

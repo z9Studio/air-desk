@@ -1,5 +1,5 @@
 [package]
-name = "app-ui"
+name = "vexel-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,10 +9,17 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-app-core.workspace = true
-app-infra.workspace = true
 async-channel.workspace = true
+dirs.workspace = true
 gpui.workspace = true
+image.workspace = true
+parking_lot.workspace = true
 rust-embed.workspace = true
 rust-i18n.workspace = true
+smallvec.workspace = true
 tracing.workspace = true
+vexel-core.workspace = true
+vexel-infra.workspace = true
+vexel-media.workspace = true
+vexel-net.workspace = true
+vexel-proto.workspace = true

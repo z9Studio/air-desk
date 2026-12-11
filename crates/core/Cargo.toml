@@ -1,5 +1,5 @@
 [package]
-name = "app-core"
+name = "vexel-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,3 +12,4 @@ jiff.workspace = true
 nucleo-matcher.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+vexel-proto.workspace = true

@@ -1,0 +1,97 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use parking_lot::Mutex;
+use quinn::Connection;
+use vexel_core::{ConnectionTransport, CoreError, SessionMetrics};
+use vexel_media::TileDeltaDecoder;
+use vexel_proto::{MAX_FRAME_BYTES, StreamKind, VideoPacket, decode_message};
+
+use crate::framed_io::read_stream_kind;
+use crate::session_client::{ClientEvent, RemoteFrame};
+
+/// Spawns concurrent QUIC datagram and uni-stream video receivers feeding `events_tx`.
+pub(crate) fn spawn_video_receivers(
+    conn: &Connection,
+    decoder: &Arc<Mutex<TileDeltaDecoder>>,
+    events_tx: &async_channel::Sender<ClientEvent>,
+    rtt_ms: &Arc<Mutex<f32>>,
+    transport: ConnectionTransport,
+) {
+    let dec_dg = Arc::clone(decoder);
+    let tx_dg = events_tx.clone();
+    let rtt_dg = Arc::clone(rtt_ms);
+    let conn_dg = conn.clone();
+    tokio::spawn(async move {
+        let mut last = Instant::now();
+        while let Ok(bytes) = conn_dg.read_datagram().await {
+            if bytes.len() > 4 {
+                let _ =
+                    handle_video_bytes(&bytes[4..], &dec_dg, &tx_dg, &rtt_dg, &mut last, transport)
+                        .await;
+            }
+        }
+    });
+
+    let dec_uni = Arc::clone(decoder);
+    let tx_uni = events_tx.clone();
+    let rtt_uni = Arc::clone(rtt_ms);
+    let conn_uni = conn.clone();
+    tokio::spawn(async move {
+        let mut last = Instant::now();
+        while let Ok(mut recv) = conn_uni.accept_uni().await {
+            if read_stream_kind(&mut recv).await == Ok(StreamKind::Video)
+                && let Ok(buf) = recv.read_to_end(MAX_FRAME_BYTES).await
+                && buf.len() > 4
+            {
+                let _ = handle_video_bytes(
+                    &buf[4..],
+                    &dec_uni,
+                    &tx_uni,
+                    &rtt_uni,
+                    &mut last,
+                    transport,
+                )
+                .await;
+            }
+        }
+    });
+}
+
+async fn handle_video_bytes(
+    payload: &[u8],
+    decoder: &Arc<Mutex<TileDeltaDecoder>>,
+    events_tx: &async_channel::Sender<ClientEvent>,
+    rtt_ms: &Arc<Mutex<f32>>,
+    last_frame: &mut Instant,
+    transport: ConnectionTransport,
+) -> Result<(), CoreError> {
+    let packet: VideoPacket = decode_message(payload)?;
+    let (width, height, dirty_tiles, bgra) = {
+        let mut dec = decoder.lock();
+        let (w, h, tiles) = dec.apply(&packet)?;
+        (w, h, tiles, dec.frame_bgra().to_vec())
+    };
+    let dt = last_frame.elapsed().as_secs_f32().max(0.001);
+    *last_frame = Instant::now();
+    let mbps = (payload.len() as f32 * 8.0) / (dt * 1_000_000.0);
+    let current_rtt = *rtt_ms.lock();
+
+    let _ = events_tx
+        .send(ClientEvent::Frame(RemoteFrame {
+            width,
+            height,
+            bgra,
+            metrics: SessionMetrics {
+                fps: (1.0 / dt).min(144.0),
+                rtt_ms: current_rtt,
+                mbps,
+                width,
+                height,
+                dirty_tiles_last: dirty_tiles,
+                transport,
+            },
+        }))
+        .await;
+    Ok(())
+}

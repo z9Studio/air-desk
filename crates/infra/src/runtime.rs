@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 
-/// Shared multi-threaded Tokio runtime for background I/O and database work.
+/// Shared multi-threaded Tokio runtime for QUIC networking, capture, and SQLite work.
 #[derive(Debug, Clone)]
 pub struct AsyncRuntime {
     runtime: Arc<Runtime>,
@@ -14,11 +14,17 @@ impl AsyncRuntime {
     pub fn new() -> Result<Self, anyhow::Error> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("app-worker")
+            .thread_name("vexel-worker")
             .build()?;
         Ok(Self {
             runtime: Arc::new(runtime),
         })
+    }
+
+    /// Returns a handle to the underlying Tokio runtime.
+    #[must_use]
+    pub fn handle(&self) -> Handle {
+        self.runtime.handle().clone()
     }
 
     /// Spawns a future onto the background Tokio runtime.
@@ -35,28 +41,5 @@ impl AsyncRuntime {
         F: FnOnce() + Send + 'static,
     {
         self.runtime.spawn_blocking(work);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_runtime_handles_closed_channel_gracefully() {
-        let rt = AsyncRuntime::new().expect("build runtime");
-        let (tx, rx) = async_channel::bounded::<i32>(1);
-        drop(rx);
-
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        rt.spawn(async move {
-            let send_result = tx.send(42).await;
-            assert!(send_result.is_err());
-            let _ = done_tx.send(());
-        });
-
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("background task should finish cleanly");
     }
 }

@@ -5,12 +5,13 @@ use gpui::{
 use rust_i18n::t;
 
 use crate::primitives::{ButtonVariant, button};
-use crate::theme::theme;
+use crate::theme::{ThemeColors, theme};
 use crate::workspace_view::{ActiveSection, WorkspaceView};
 
 /// Renders the pure-GPUI Command Palette modal overlay (`Cmd/Ctrl+K`).
 pub fn render_command_palette(cx: &mut Context<'_, WorkspaceView>) -> impl IntoElement {
     let colors = theme(cx);
+    let actions = render_palette_actions(colors, cx);
 
     div()
         .id("command-palette-backdrop")
@@ -24,7 +25,7 @@ pub fn render_command_palette(cx: &mut Context<'_, WorkspaceView>) -> impl IntoE
         .child(
             div()
                 .id("command-palette-card")
-                .w(px(400.0))
+                .w(px(420.0))
                 .p_4()
                 .rounded_lg()
                 .border_1()
@@ -56,50 +57,78 @@ pub fn render_command_palette(cx: &mut Context<'_, WorkspaceView>) -> impl IntoE
                         .text_color(colors.muted_foreground)
                         .child(t!("command.palette_hint").into_owned()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            button(
-                                "cmd-notes",
-                                t!("sidebar.notes").into_owned(),
-                                ButtonVariant::Ghost,
-                                false,
-                                colors,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_section(ActiveSection::Notes, cx);
-                                this.close_palette(cx);
-                            })),
-                        )
-                        .child(
-                            button(
-                                "cmd-settings",
-                                t!("sidebar.settings").into_owned(),
-                                ButtonVariant::Ghost,
-                                false,
-                                colors,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_section(ActiveSection::Settings, cx);
-                                this.close_palette(cx);
-                            })),
-                        )
-                        .child(
-                            button(
-                                "cmd-theme",
-                                t!("theme.toggle").into_owned(),
-                                ButtonVariant::Ghost,
-                                false,
-                                colors,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_theme(cx);
-                                this.close_palette(cx);
-                            })),
-                        ),
-                ),
+                .child(actions),
         )
+}
+
+fn render_palette_actions(
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            button(
+                "cmd-loopback",
+                t!("connect.loopback_btn").into_owned(),
+                ButtonVariant::Ghost,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.launch_loopback(cx);
+                this.close_palette(cx);
+            })),
+        )
+        .child(section_cmd(
+            "cmd-lan",
+            t!("sidebar.lan").into_owned(),
+            ActiveSection::Lan,
+            colors,
+            cx,
+        ))
+        .child(section_cmd(
+            "cmd-ab",
+            t!("sidebar.address_book").into_owned(),
+            ActiveSection::AddressBook,
+            colors,
+            cx,
+        ))
+        .child(section_cmd(
+            "cmd-settings",
+            t!("sidebar.settings").into_owned(),
+            ActiveSection::Settings,
+            colors,
+            cx,
+        ))
+        .child(
+            button(
+                "cmd-theme",
+                t!("theme.toggle").into_owned(),
+                ButtonVariant::Ghost,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_theme(cx);
+                this.close_palette(cx);
+            })),
+        )
+}
+
+fn section_cmd(
+    id: &'static str,
+    label: String,
+    section: ActiveSection,
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> impl IntoElement + use<> {
+    button(id, label, ButtonVariant::Ghost, false, colors).on_click(cx.listener(
+        move |this, _, _, cx| {
+            this.set_section(section, cx);
+            this.close_palette(cx);
+        },
+    ))
 }

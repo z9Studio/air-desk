@@ -1,8 +1,12 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Run the desktop application in dev mode
+# Run Vexel desktop app in dev mode
 dev:
-    cargo run -p rust-boilerplate
+    cargo run -p vexel
+
+# Run standalone Signaling & Relay server
+relay *args:
+    cargo run -p vexel-relay -- {{args}}
 
 # Type-check all workspace crates
 check:
@@ -31,8 +35,9 @@ doc:
 
 # Build release binary with line-table debug symbols for flamegraphs/samply
 profile:
-    cargo build --profile profiling -p rust-boilerplate
+    cargo build --profile profiling -p vexel
 
 # Build optimized distribution binary
 dist:
-    cargo build --profile dist -p rust-boilerplate
+    cargo build --profile dist -p vexel --bin vexel
+    cargo build --profile dist -p vexel-relay --bin vexel-relay

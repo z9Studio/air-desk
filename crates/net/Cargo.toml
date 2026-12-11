@@ -1,0 +1,29 @@
+[package]
+name = "vexel-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-channel.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+mdns-sd.workspace = true
+parking_lot.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vexel-core.workspace = true
+vexel-media.workspace = true
+vexel-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,4 +1,4 @@
-//! Infrastructure services: configuration persistence, SQLite storage, logging, and async runtime.
+//! Infrastructure services: Vexel config persistence, SQLite address book, logging, and Tokio runtime.
 
 pub mod config;
 pub mod db;

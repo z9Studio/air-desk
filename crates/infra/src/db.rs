@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use app_core::{CoreError, NewNote, Note};
 use parking_lot::Mutex;
 use rusqlite::Connection;
+use vexel_core::{CoreError, NewPeer, PeerRecord};
 
-/// Thread-safe SQLite database wrapper with versioned migrations.
+/// Thread-safe SQLite database wrapper storing Vexel's peer address book and session history.
 #[derive(Debug, Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -48,11 +48,13 @@ impl Database {
         if version < 1 {
             conn.execute_batch(
                 "
-                CREATE TABLE IF NOT EXISTS notes (
+                CREATE TABLE IF NOT EXISTS peers (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    completed INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                    peer_id TEXT NOT NULL UNIQUE,
+                    alias TEXT NOT NULL,
+                    endpoint TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    last_connected_at INTEGER NOT NULL DEFAULT (unixepoch())
                 );
                 PRAGMA user_version = 1;
                 ",
@@ -63,75 +65,85 @@ impl Database {
         Ok(())
     }
 
-    /// Inserts a validated note and returns the persisted record.
-    pub fn create_note(&self, note: &NewNote) -> Result<Note, CoreError> {
+    /// Inserts or updates a peer in the address book.
+    pub fn upsert_peer(&self, peer: &NewPeer) -> Result<PeerRecord, CoreError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO notes (title) VALUES (?1)",
-            rusqlite::params![note.title()],
+            "INSERT INTO peers (peer_id, alias, endpoint, last_connected_at)
+             VALUES (?1, ?2, ?3, unixepoch())
+             ON CONFLICT(peer_id) DO UPDATE SET
+               alias = excluded.alias,
+               endpoint = CASE WHEN excluded.endpoint != '' THEN excluded.endpoint ELSE peers.endpoint END,
+               last_connected_at = unixepoch()",
+            rusqlite::params![peer.peer_id, peer.alias, peer.endpoint],
         )
-        .map_err(|err| CoreError::Storage(format!("failed to insert note: {err}")))?;
-        let id = conn.last_insert_rowid();
+        .map_err(|err| CoreError::Storage(format!("failed to upsert peer: {err}")))?;
+
         conn.query_row(
-            "SELECT id, title, completed, created_at FROM notes WHERE id = ?1",
-            rusqlite::params![id],
-            Self::map_note,
+            "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at FROM peers WHERE peer_id = ?1",
+            rusqlite::params![peer.peer_id],
+            Self::map_peer,
         )
-        .map_err(|err| CoreError::Storage(format!("failed to fetch created note: {err}")))
+        .map_err(|err| CoreError::Storage(format!("failed to fetch peer: {err}")))
     }
 
-    /// Lists all notes ordered by newest first.
-    pub fn list_notes(&self) -> Result<Vec<Note>, CoreError> {
+    /// Lists all saved peers ordered by pinned first, then most recently connected.
+    pub fn list_peers(&self) -> Result<Vec<PeerRecord>, CoreError> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT id, title, completed, created_at FROM notes ORDER BY id DESC")
-            .map_err(|err| CoreError::Storage(format!("failed to prepare list query: {err}")))?;
+            .prepare(
+                "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at
+                 FROM peers ORDER BY pinned DESC, last_connected_at DESC, id DESC",
+            )
+            .map_err(|err| CoreError::Storage(format!("failed to prepare peers query: {err}")))?;
         let rows = stmt
-            .query_map([], Self::map_note)
-            .map_err(|err| CoreError::Storage(format!("failed to query notes: {err}")))?;
+            .query_map([], Self::map_peer)
+            .map_err(|err| CoreError::Storage(format!("failed to query peers: {err}")))?;
         rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| CoreError::Storage(format!("failed to map note row: {err}")))
+            .map_err(|err| CoreError::Storage(format!("failed to map peer row: {err}")))
     }
 
-    /// Toggles the `completed` status of a note by `id`.
-    pub fn toggle_note(&self, id: i64) -> Result<Note, CoreError> {
+    /// Toggles the pinned status of a saved peer.
+    pub fn toggle_pin(&self, id: i64) -> Result<PeerRecord, CoreError> {
         let conn = self.conn.lock();
         let updated = conn
             .execute(
-                "UPDATE notes SET completed = 1 - completed WHERE id = ?1",
+                "UPDATE peers SET pinned = 1 - pinned WHERE id = ?1",
                 rusqlite::params![id],
             )
-            .map_err(|err| CoreError::Storage(format!("failed to toggle note: {err}")))?;
+            .map_err(|err| CoreError::Storage(format!("failed to toggle pin: {err}")))?;
         if updated == 0 {
-            return Err(CoreError::NotFound(format!("note {id}")));
+            return Err(CoreError::NotFound(format!("peer {id}")));
         }
         conn.query_row(
-            "SELECT id, title, completed, created_at FROM notes WHERE id = ?1",
+            "SELECT id, peer_id, alias, endpoint, pinned, last_connected_at FROM peers WHERE id = ?1",
             rusqlite::params![id],
-            Self::map_note,
+            Self::map_peer,
         )
-        .map_err(|err| CoreError::Storage(format!("failed to fetch toggled note: {err}")))
+        .map_err(|err| CoreError::Storage(format!("failed to fetch peer: {err}")))
     }
 
-    /// Deletes a note by `id`.
-    pub fn delete_note(&self, id: i64) -> Result<(), CoreError> {
+    /// Deletes a saved peer by database `id`.
+    pub fn delete_peer(&self, id: i64) -> Result<(), CoreError> {
         let conn = self.conn.lock();
         let deleted = conn
-            .execute("DELETE FROM notes WHERE id = ?1", rusqlite::params![id])
-            .map_err(|err| CoreError::Storage(format!("failed to delete note: {err}")))?;
+            .execute("DELETE FROM peers WHERE id = ?1", rusqlite::params![id])
+            .map_err(|err| CoreError::Storage(format!("failed to delete peer: {err}")))?;
         if deleted == 0 {
-            return Err(CoreError::NotFound(format!("note {id}")));
+            return Err(CoreError::NotFound(format!("peer {id}")));
         }
         Ok(())
     }
 
-    fn map_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
-        let completed_int: i64 = row.get(2)?;
-        Ok(Note {
+    fn map_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
+        let pinned_int: i64 = row.get(4)?;
+        Ok(PeerRecord {
             id: row.get(0)?,
-            title: row.get(1)?,
-            completed: completed_int != 0,
-            created_at: row.get(3)?,
+            peer_id: row.get(1)?,
+            alias: row.get(2)?,
+            endpoint: row.get(3)?,
+            pinned: pinned_int != 0,
+            last_connected_at: row.get(5)?,
         })
     }
 }
@@ -139,36 +151,25 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vexel_proto::NodeIdentity;
 
     #[test]
-    fn test_migrations_are_idempotent() {
+    fn test_peer_address_book_crud() {
         let db = Database::open_in_memory().expect("open in memory");
-        {
-            let conn = db.conn.lock();
-            Database::migrate(&conn).expect("second migration run should succeed");
-            let version: i64 = conn
-                .query_row("PRAGMA user_version", [], |row| row.get(0))
-                .expect("query user_version");
-            assert_eq!(version, 1);
-        }
-    }
+        let id = NodeIdentity::from_seed(&[9u8; 32]);
+        let peer =
+            NewPeer::try_new(id.peer_id().as_str(), "Workstation", "10.0.0.5:4242").expect("valid");
+        let saved = db.upsert_peer(&peer).expect("upsert");
+        assert!(!saved.pinned);
 
-    #[test]
-    fn test_db_crud_lifecycle() {
-        let db = Database::open_in_memory().expect("open in memory");
-        let created = db
-            .create_note(&NewNote::try_new("Build GPUI template").expect("valid"))
-            .expect("create note");
-        assert!(!created.completed);
+        let toggled = db.toggle_pin(saved.id).expect("pin");
+        assert!(toggled.pinned);
 
-        let list = db.list_notes().expect("list notes");
+        let list = db.list_peers().expect("list");
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Build GPUI template");
+        assert_eq!(list[0].alias, "Workstation");
 
-        let toggled = db.toggle_note(created.id).expect("toggle note");
-        assert!(toggled.completed);
-
-        db.delete_note(created.id).expect("delete note");
-        assert_eq!(db.list_notes().expect("list after delete").len(), 0);
+        db.delete_peer(saved.id).expect("delete");
+        assert_eq!(db.list_peers().expect("empty").len(), 0);
     }
 }

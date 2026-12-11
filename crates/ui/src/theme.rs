@@ -1,7 +1,7 @@
-use app_core::ThemePreference;
 use gpui::{App, Global, Hsla, WindowAppearance, rgb};
+use vexel_core::ThemePreference;
 
-/// Semantic color palette for the pure-GPUI interface.
+/// Semantic color palette for Vexel's pure-GPUI interface.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeColors {
     pub background: Hsla,
@@ -13,6 +13,7 @@ pub struct ThemeColors {
     pub accent: Hsla,
     pub accent_foreground: Hsla,
     pub danger: Hsla,
+    pub success: Hsla,
 }
 
 impl ThemeColors {
@@ -29,6 +30,7 @@ impl ThemeColors {
             accent: rgb(0x0025_63EB).into(),
             accent_foreground: rgb(0x00FF_FFFF).into(),
             danger: rgb(0x00DC_2626).into(),
+            success: rgb(0x0016_A34A).into(),
         }
     }
 
@@ -37,14 +39,15 @@ impl ThemeColors {
     pub fn dark() -> Self {
         Self {
             background: rgb(0x0009_090B).into(),
-            surface: rgb(0x0018_181B).into(),
-            surface_hover: rgb(0x0027_272A).into(),
-            border: rgb(0x0027_272A).into(),
+            surface: rgb(0x0014_1418).into(),
+            surface_hover: rgb(0x0022_2229).into(),
+            border: rgb(0x0027_272F).into(),
             foreground: rgb(0x00FA_FAFA).into(),
             muted_foreground: rgb(0x00A1_A1AA).into(),
             accent: rgb(0x003B_82F6).into(),
             accent_foreground: rgb(0x00FF_FFFF).into(),
             danger: rgb(0x00EF_4444).into(),
+            success: rgb(0x0022_C55E).into(),
         }
     }
 }

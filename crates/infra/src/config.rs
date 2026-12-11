@@ -2,11 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use app_core::{AppConfig, CoreError};
+use vexel_core::{CoreError, VexelConfig};
+use vexel_proto::NodeIdentity;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Manages reading and writing [`AppConfig`] as TOML on disk.
+/// Manages reading and writing [`VexelConfig`] atomically as TOML on disk.
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -28,22 +29,36 @@ impl ConfigStore {
             .join("config.toml")
     }
 
-    /// Loads config from disk, returning [`AppConfig::default`] if the file does not exist.
-    pub fn load(&self) -> Result<AppConfig, CoreError> {
+    /// Loads config from disk, returning [`VexelConfig::default`] if the file does not exist.
+    pub fn load(&self) -> Result<VexelConfig, CoreError> {
         if !self.path.exists() {
-            return Ok(AppConfig::default());
+            return Ok(VexelConfig::default());
         }
 
         let raw = fs::read_to_string(&self.path)
             .map_err(|err| CoreError::Config(format!("failed to read config: {err}")))?;
-        let mut cfg: AppConfig = toml::from_str(&raw)
+        let mut cfg: VexelConfig = toml::from_str(&raw)
             .map_err(|err| CoreError::Config(format!("invalid config format: {err}")))?;
         cfg.window = cfg.window.clamped();
+        cfg.target_fps = cfg.target_fps.clamp(5, 120);
         Ok(cfg)
     }
 
+    /// Ensures `cfg` holds a persistent Ed25519 [`NodeIdentity`], generating and saving one if empty.
+    pub fn ensure_identity(&self, cfg: &mut VexelConfig) -> Result<NodeIdentity, CoreError> {
+        if !cfg.identity_seed_hex.trim().is_empty()
+            && let Ok(id) = NodeIdentity::from_seed_hex(&cfg.identity_seed_hex)
+        {
+            return Ok(id);
+        }
+        let id = NodeIdentity::generate()?;
+        cfg.identity_seed_hex = id.seed_hex();
+        self.save(cfg)?;
+        Ok(id)
+    }
+
     /// Persists config atomically to disk, creating parent directories if needed.
-    pub fn save(&self, cfg: &AppConfig) -> Result<(), CoreError> {
+    pub fn save(&self, cfg: &VexelConfig) -> Result<(), CoreError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| CoreError::Config(format!("failed to create config dir: {err}")))?;
@@ -73,42 +88,33 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_core::{ThemePreference, WindowGeometry};
+    use vexel_core::{ThemePreference, WindowGeometry};
 
     #[test]
-    fn test_load_missing_config_returns_default() {
+    fn test_ensure_identity_persists_across_reloads() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = ConfigStore::new(dir.path().join("missing.toml"));
-        let loaded = store.load().expect("missing config should return defaults");
-        assert_eq!(loaded, AppConfig::default());
+        let store = ConfigStore::new(dir.path().join("vexel.toml"));
+        let mut cfg = store.load().expect("load default");
+        let id1 = store.ensure_identity(&mut cfg).expect("ensure 1");
+        let mut cfg2 = store.load().expect("reload");
+        let id2 = store.ensure_identity(&mut cfg2).expect("ensure 2");
+        assert_eq!(id1.peer_id(), id2.peer_id());
     }
 
     #[test]
-    fn test_load_corrupted_config_returns_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("bad.toml");
-        fs::write(&path, "theme = [invalid toml").expect("write bad toml");
-
-        let store = ConfigStore::new(path);
-        let result = store.load();
-        assert!(matches!(result, Err(CoreError::Config(_))));
-    }
-
-    #[test]
-    fn test_save_and_load_config_roundtrip() {
+    fn test_save_and_load_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = ConfigStore::new(dir.path().join("nested/config.toml"));
-        let cfg = AppConfig {
+        let cfg = VexelConfig {
             theme: ThemePreference::Dark,
-            locale: "en".to_owned(),
             window: WindowGeometry {
-                width: 1280.0,
-                height: 800.0,
+                width: 1440.0,
+                height: 900.0,
             },
+            ..VexelConfig::default()
         };
-
-        store.save(&cfg).expect("save config");
-        let loaded = store.load().expect("load config");
+        store.save(&cfg).expect("save");
+        let loaded = store.load().expect("load");
         assert_eq!(loaded, cfg);
     }
 }

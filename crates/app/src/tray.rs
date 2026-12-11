@@ -52,7 +52,7 @@ impl SystemTray {
         let icon = build_default_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Rust GPUI Boilerplate")
+            .with_tooltip("Vexel Remote Desktop")
             .with_icon(icon)
             .build()?;
 
